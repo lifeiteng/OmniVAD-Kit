@@ -34,12 +34,32 @@ fn creates_from_bundle_bytes() {
 }
 
 #[test]
-fn rejects_sub_frame_audio() {
+fn sub_frame_audio_has_no_segments_or_probabilities() {
     let vad = Vad::from_bundle_path(vad_model_path()).expect("create VAD");
-    let error = vad
-        .detect_f32(&vec![0.0; 120], PostConfig::default())
-        .expect_err("sub-frame audio should fail");
-    assert_ne!(error.code, omnivad_sys::OMNI_OK);
+    for samples in [1, 399] {
+        let floats = &[0.0; 399][..samples];
+        let pcm = &[0; 399][..samples];
+        let config = PostConfig::default();
+        assert!(vad.detect_f32(floats, config).unwrap().is_empty());
+        assert!(vad.detect_i16(pcm, config).unwrap().is_empty());
+        assert!(vad.detect_probs_f32(floats).unwrap().is_empty());
+        assert!(vad.detect_probs_i16(pcm).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn rejects_empty_audio() {
+    let vad = Vad::from_bundle_path(vad_model_path()).expect("create VAD");
+    let config = PostConfig::default();
+    let errors = [
+        vad.detect_f32(&[], config).unwrap_err(),
+        vad.detect_i16(&[], config).unwrap_err(),
+        vad.detect_probs_f32(&[]).unwrap_err(),
+        vad.detect_probs_i16(&[]).unwrap_err(),
+    ];
+    assert!(errors
+        .iter()
+        .all(|err| err.code == omnivad_sys::OMNI_ERR_NO_FRAMES));
 }
 
 #[test]

@@ -150,7 +150,8 @@ OMNIVAD_API OmniVadHandle omni_vad_create(const char* bundle_path, int* out_erro
  */
 OMNIVAD_API OmniVadHandle omni_vad_create_from_buffer(const void* data, int size, int* out_error);
 
-/** Detect speech segments from float audio [-1.0, 1.0]. */
+/** Detect speech segments from float audio [-1.0, 1.0].
+ * A non-empty clip under 400 samples succeeds with a NULL output and zero count. */
 OMNIVAD_API int omni_vad_detect(
     OmniVadHandle handle,
     const float* audio_data,
@@ -160,7 +161,7 @@ OMNIVAD_API int omni_vad_detect(
     int* out_count
 );
 
-/** Detect speech segments from int16 PCM audio. */
+/** Int16 PCM variant of omni_vad_detect, with the same short-clip behavior. */
 OMNIVAD_API int omni_vad_detect_int16(
     OmniVadHandle handle,
     const int16_t* audio_data,
@@ -170,14 +171,15 @@ OMNIVAD_API int omni_vad_detect_int16(
     int* out_count
 );
 
-/** Get per-frame speech probabilities from float audio [-1.0, 1.0]. */
+/** Get per-frame speech probabilities from float audio [-1.0, 1.0].
+ * A non-empty clip under 400 samples succeeds with a NULL output and zero frames. */
 OMNIVAD_API int omni_vad_detect_probs(
     OmniVadHandle handle,
     const float* audio_data, int num_samples,
     float** out_probs, int* out_frames
 );
 
-/** Get per-frame speech probabilities from int16 PCM audio. */
+/** Int16 PCM variant of omni_vad_detect_probs, with the same short-clip behavior. */
 OMNIVAD_API int omni_vad_detect_probs_int16(
     OmniVadHandle handle,
     const int16_t* audio_data, int num_samples,

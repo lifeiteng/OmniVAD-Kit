@@ -68,7 +68,8 @@ def test_borderline_uses_native_fallback():
 @pytest.mark.parametrize(
     "audio",
     [
-        np.zeros(399, dtype=np.float32),
+        np.zeros(0, dtype=np.float32),
+        np.full(399, np.nan, dtype=np.float32),
         np.zeros(400, dtype=np.float64),
         np.full(400, np.nan, dtype=np.float32),
         np.zeros((400, 2), dtype=np.float32),
@@ -84,6 +85,24 @@ def test_rejects_other_model_graph():
         OmniVADGPU(model_path=DATA.parent.parent / "models/aed.omnivad", device="cpu")
 
 
+def test_sub_frame_items_keep_their_positions_in_batches(backend):
+    speech = sf.read(DATA / "hello_en.wav", dtype="float32")[0]
+    audios = [np.zeros(1, dtype=np.float32), speech, np.zeros(399, dtype=np.float32), speech[:400]]
+    probabilities = backend.detect_probs_batch(audios)
+    assert [len(probs) for probs in probabilities] == [0, 1 + (len(speech) - 400) // 160, 0, 1]
+    assert all(probs.dtype == np.float32 for probs in probabilities)
+    for index in (1, 3):
+        np.testing.assert_allclose(
+            probabilities[index], backend.detect_probs_batch([audios[index]])[0], atol=5e-5, rtol=5e-4
+        )
+    results = backend.detect_batch(audios)
+    assert results == [backend.detect(audio) for audio in audios]
+    with OmniVAD() as native:
+        assert results[1] == native.detect(speech)
+        assert results[1]["timestamps"]
+        assert backend.detect_batch(audios[::2]) == [native.detect(audio) for audio in audios[::2]]
+
+
 @pytest.mark.parametrize("samples", [400, 401, 559])
 def test_one_frame_inputs_are_supported(backend, samples):
     # Native ncnn Crop cannot allocate its zero-length future-context branch.
@@ -92,3 +111,10 @@ def test_one_frame_inputs_are_supported(backend, samples):
     probabilities = backend.detect_probs_batch([audio])[0]
     assert probabilities.shape == (1,) and np.isfinite(probabilities).all()
     assert backend.detect(audio)["timestamps"] == []
+
+
+def test_one_frame_near_threshold_stays_on_gpu(backend, monkeypatch):
+    monkeypatch.setattr(backend, "fallback_margin", 1)
+    fallback_count = backend.fallback_count
+    assert backend.detect(np.zeros(400, dtype=np.float32)) == {"duration": 0.025, "timestamps": []}
+    assert backend.fallback_count == fallback_count

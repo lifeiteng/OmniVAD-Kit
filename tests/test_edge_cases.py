@@ -35,12 +35,23 @@ def svad():
 # --- VAD edge cases ---
 
 
-@pytest.mark.parametrize("n_samples", [0, 1, 2, 10, 100, 159, 399])
-def test_vad_tiny_audio(vad, n_samples):
-    """Audio shorter than one frame (400 samples = 25ms) should raise."""
-    audio = np.zeros(n_samples, dtype=np.float32)
+@pytest.mark.parametrize("dtype", [np.float32, np.int16])
+def test_vad_empty_audio(vad, dtype):
+    audio = np.zeros(0, dtype=dtype)
     with pytest.raises(RuntimeError):
         vad.detect(audio)
+    with pytest.raises(RuntimeError):
+        vad.detect_probs(audio)
+
+
+@pytest.mark.parametrize("n_samples", [1, 2, 10, 100, 159, 399])
+@pytest.mark.parametrize("dtype", [np.float32, np.int16])
+def test_vad_tiny_audio(vad, n_samples, dtype):
+    audio = np.zeros(n_samples, dtype=dtype)
+    assert vad.detect(audio) == {"duration": round(n_samples / 16000, 3), "timestamps": []}
+    probs = vad.detect_probs(audio)
+    assert probs.shape == (0,)
+    assert probs.dtype == np.float32
 
 
 @pytest.mark.parametrize("n_samples", [400, 500])
@@ -65,13 +76,6 @@ def test_vad_silence(vad):
     result = vad.detect(audio)
     assert result["duration"] == pytest.approx(1.0, abs=0.001)
     assert len(result["timestamps"]) == 0
-
-
-def test_vad_raw_tiny(vad):
-    """detect_probs on sub-frame audio should raise."""
-    audio = np.zeros(100, dtype=np.float32)
-    with pytest.raises(RuntimeError):
-        vad.detect_probs(audio)
 
 
 def test_vad_raw_two_frames(vad):

@@ -15,6 +15,16 @@ import torch.nn.functional as F
 
 from ._binding import default_model_dir
 
+_FRAME_LENGTH = 400
+_FRAME_SHIFT = 160
+
+
+def _validate_audio(audio):
+    if not isinstance(audio, np.ndarray) or audio.dtype != np.float32 or audio.ndim != 1:
+        raise ValueError("Expected float32 mono arrays")
+    if not len(audio) or not np.isfinite(audio).all():
+        raise ValueError("Expected non-empty finite audio")
+
 
 class _Weights:
     def __init__(self, data):
@@ -133,17 +143,18 @@ class OmniVADGPU:
     def features(self, audios):
         if not audios:
             raise ValueError("An empty VAD batch is not supported")
-        lengths = []
         for audio in audios:
-            if not isinstance(audio, np.ndarray) or audio.dtype != np.float32 or audio.ndim != 1:
-                raise ValueError("Expected float32 mono arrays")
-            if len(audio) < 400 or not np.isfinite(audio).all():
-                raise ValueError("Expected finite audio with at least one 25 ms frame")
-            lengths.append(1 + (len(audio) - 400) // 160)
+            _validate_audio(audio)
+            if len(audio) < _FRAME_LENGTH:
+                raise ValueError("Expected audio with at least one 25 ms frame")
+        return self._features(audios)
+
+    def _features(self, audios):
+        lengths = [1 + (len(audio) - _FRAME_LENGTH) // _FRAME_SHIFT for audio in audios]
         samples = np.zeros((len(audios), max(map(len, audios))), dtype=np.float32)
         for i, audio in enumerate(audios):
             samples[i, : len(audio)] = audio
-        frames = (torch.from_numpy(samples).to(self.device) * 32768).unfold(1, 400, 160)
+        frames = (torch.from_numpy(samples).to(self.device) * 32768).unfold(1, _FRAME_LENGTH, _FRAME_SHIFT)
         frames = frames - frames.mean(-1, keepdim=True)
         # The native frontend stores the previous frame's last pre-emphasized
         # sample, rather than the previous waveform sample. Preserve that rule.
@@ -176,30 +187,50 @@ class OmniVADGPU:
         probabilities = torch.sigmoid(linear(F.relu(linear(state, 16)), 17).squeeze(-1) + 0.04882)
         return probabilities
 
+    @torch.inference_mode()
     def detect_probs_batch(self, audios):
-        features, lengths = self.features(audios)
-        output = self.infer_features(features, lengths).cpu().numpy()
-        return [np.array(row[: int(length)], copy=True) for row, length in zip(output, lengths.cpu().tolist())]
+        """Return one probability array per clip, including empty arrays for sub-frame clips."""
+        if not audios:
+            raise ValueError("An empty VAD batch is not supported")
+        results = [np.empty(0, dtype=np.float32) for _ in audios]
+        indices, candidates = [], []
+        for index, audio in enumerate(audios):
+            _validate_audio(audio)
+            if len(audio) >= _FRAME_LENGTH:
+                indices.append(index)
+                candidates.append(audio)
+        if candidates:
+            features, lengths = self._features(candidates)
+            output = self.infer_features(features, lengths).cpu().numpy()
+            for index, row, length in zip(indices, output, lengths.cpu().tolist()):
+                results[index] = row[:length].copy()
+        return results
 
     def detect_batch(self, audios, sample_rate=16000):
+        """Return durations and speech timestamps for clips in input order."""
         if sample_rate != 16000:
             raise ValueError("GPU VAD accepts only 16 kHz audio")
         probabilities = self.detect_probs_batch(audios)
         results = []
         for audio, probs in zip(audios, probabilities):
+            duration = round(len(audio) / sample_rate, 3)
+            if not probs.size:
+                results.append(dict(duration=duration, timestamps=[]))
+                continue
             timestamps, smooth = _segments(probs, len(audio), self.config)
             # Threshold-near clips use the existing native path. Long-clip split
             # points depend on argmin and also conservatively use native output.
             borderline = bool(np.any(np.abs(smooth - self.config["threshold"]) <= self.fallback_margin))
             long_clip = self.config["max_speech_frames"] > 0 and len(probs) > self.config["max_speech_frames"]
-            if borderline or long_clip:
+            # Native ncnn inference requires at least two frames.
+            if len(probs) >= 2 and (borderline or long_clip):
                 if self._cpu is None:
                     from .vad import OmniVAD
 
                     self._cpu = OmniVAD(model_path=str(self.model_path), **self.config)
                 timestamps = self._cpu.detect(audio, sample_rate)["timestamps"]
                 self.fallback_count += 1
-            results.append(dict(duration=round(len(audio) / sample_rate, 3), timestamps=timestamps))
+            results.append(dict(duration=duration, timestamps=timestamps))
         return results
 
     def detect(self, audio, sample_rate=16000):

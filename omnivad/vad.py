@@ -94,7 +94,8 @@ class OmniVAD:
         Returns
         -------
         dict
-            ``{'duration': float, 'timestamps': [(start, end), ...]}``
+            ``{'duration': float, 'timestamps': [(start, end), ...]}``.
+            Non-empty audio shorter than one frame has no timestamps.
         """
         _validate_chunking(chunk_seconds, overlap_seconds, workers)
         data, fmt = _load_audio(audio, sample_rate)
@@ -180,9 +181,12 @@ class OmniVAD:
 
         _check(fn(self._handle, ptr, len(data), ctypes.byref(probs_ptr), ctypes.byref(num_frames)))
 
-        result = np.ctypeslib.as_array(probs_ptr, shape=(num_frames.value,)).copy()
-        _lib.omni_free(probs_ptr)
-        return result
+        try:
+            if num_frames.value == 0:
+                return np.empty(0, dtype=np.float32)
+            return np.ctypeslib.as_array(probs_ptr, shape=(num_frames.value,)).copy()
+        finally:
+            _lib.omni_free(probs_ptr)
 
     def close(self):
         if self._handle:

@@ -1492,6 +1492,11 @@ static int vad_detect_int16range(
 {
     if (!handle) return OMNI_ERR_NULL_HANDLE;
     if (!out_segments || !out_count) return OMNI_ERR_NULL_POINTER;
+    if (num_samples < FRAME_LENGTH) {
+        *out_segments = NULL;
+        *out_count = 0;
+        return num_samples == 0 ? OMNI_ERR_NO_FRAMES : OMNI_OK;
+    }
 
     OmniPostConfig cfg = config ? *config : omni_post_config_default();
 
@@ -1553,6 +1558,11 @@ static int vad_detect_probs_int16range(
 {
     if (!handle) return OMNI_ERR_NULL_HANDLE;
     if (!out_probs || !out_frames) return OMNI_ERR_NULL_POINTER;
+    if (num_samples < FRAME_LENGTH) {
+        *out_probs = NULL;
+        *out_frames = 0;
+        return num_samples == 0 ? OMNI_ERR_NO_FRAMES : OMNI_OK;
+    }
 
     std::vector<float> probs;
     int num_frames = 0;
