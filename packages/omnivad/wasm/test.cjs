@@ -87,6 +87,14 @@ async function main() {
   assert.ok(Math.abs(end   - 1.82) < 0.05, `End ${end} not close to 1.82`);
 
   if (segP) M._free(segP);
+  for (const [samples, expectedStatus] of [[399, 0], [0, -7]]) {
+    const shortRet = M.ccall("omni_vad_detect", "number",
+      ["number","number","number","number","number","number"],
+      [vadHandle, audioPtr, samples, cfgPtr, segPP, countP]);
+    assert.strictEqual(shortRet, expectedStatus, `VAD status for ${samples} samples`);
+    assert.strictEqual(M.getValue(segPP, "i32"), 0);
+    assert.strictEqual(M.getValue(countP, "i32"), 0);
+  }
   M.ccall("omni_vad_destroy", null, ["number"], [vadHandle]);
   M._free(audioPtr);
   M._free(cfgPtr);
