@@ -40,6 +40,23 @@ class Fbank {
     make_bitrev(fft_points_, bitrev_.data());
     InitMelFilters();
     InitWindow();
+    if (fft_points_ >= 8) {
+      half_fft_ = fft_points_ / 2;
+      const int half_fft_4 = half_fft_ / 4;
+      half_bitrev_.resize(half_fft_);
+      half_sintbl_.resize(half_fft_ + half_fft_4);
+      make_sintbl(half_fft_, half_sintbl_.data());
+      make_bitrev(half_fft_, half_bitrev_.data());
+      const int tw_n = half_fft_ / 2 + 1;
+      rfft_cos_.resize(tw_n);
+      rfft_sin_.resize(tw_n);
+      for (int k = 0; k < tw_n; ++k) {
+        double angle = M_2PI * static_cast<double>(k) /
+                       static_cast<double>(fft_points_);
+        rfft_cos_[k] = static_cast<float>(cos(angle));
+        rfft_sin_[k] = static_cast<float>(sin(angle));
+      }
+    }
   }
 
   void InitMelFilters() {
@@ -120,73 +137,39 @@ class Fbank {
     }
   }
 
+  int NumFrames(int num_samples) const {
+    if (num_samples < frame_length_) return 0;
+    return 1 + ((num_samples - frame_length_) / frame_shift_);
+  }
+
   // Compute fbank feat, return num frames
   // Output is flattened: [num_frames * num_bins]
   int Compute(const std::vector<float>& wave, std::vector<float>* feat) {
-    int num_samples = wave.size();
+    if (!feat) return 0;
+    int num_frames = NumFrames(static_cast<int>(wave.size()));
+    if (num_frames <= 0) return 0;
+    feat->resize(static_cast<size_t>(num_frames) * num_bins_);
+    return ComputeImpl(wave.data(), static_cast<int>(wave.size()), feat->data(),
+                       pre_emphasis_state_);
+  }
 
-    if (num_samples < frame_length_) return 0;
-    int num_frames = 1 + ((num_samples - frame_length_) / frame_shift_);
-    feat->resize(num_frames * num_bins_);
+  // Stateless thread-safe computation with zero mutable state touched.
+  int ComputeStateless(const float* wave, int num_samples,
+                       std::vector<float>* feat) const {
+    if (!wave || !feat) return 0;
+    int num_frames = NumFrames(num_samples);
+    if (num_frames <= 0) return 0;
+    feat->resize(static_cast<size_t>(num_frames) * num_bins_);
+    float pre_emphasis_state = 0.0f;
+    return ComputeImpl(wave, num_samples, feat->data(), pre_emphasis_state);
+  }
 
-    std::vector<float> fft_real(fft_points_, 0), fft_img(fft_points_, 0);
-    std::vector<float> power(fft_points_ / 2);
-
-    for (int i = 0; i < num_frames; ++i) {
-      std::vector<float> data(wave.begin() + i * frame_shift_,
-                              wave.begin() + i * frame_shift_ + frame_length_);
-
-      // remove dc offset
-      if (remove_dc_offset_) {
-        float mean = 0.0;
-        for (size_t j = 0; j < data.size(); ++j) mean += data[j];
-        mean /= data.size();
-        for (size_t j = 0; j < data.size(); ++j) data[j] -= mean;
-      }
-
-      // pre emphasis (streaming version, maintains state)
-      if (pre_emphasis_) {
-        float prev = pre_emphasis_state_;
-        for (size_t j = 0; j < data.size(); ++j) {
-          float curr = data[j];
-          data[j] = curr - 0.97f * prev;
-          prev = curr;
-        }
-        pre_emphasis_state_ = data.back();
-      }
-
-      ApplyWindow(&data);
-
-      // FFT
-      memset(fft_img.data(), 0, sizeof(float) * fft_points_);
-      memset(fft_real.data() + frame_length_, 0,
-             sizeof(float) * (fft_points_ - frame_length_));
-      memcpy(fft_real.data(), data.data(), sizeof(float) * frame_length_);
-      fft(bitrev_.data(), sintbl_.data(), fft_real.data(), fft_img.data(),
-          fft_points_);
-
-      // power spectrum
-      for (int j = 0; j < fft_points_ / 2; ++j) {
-        power[j] = fft_real[j] * fft_real[j] + fft_img[j] * fft_img[j];
-      }
-
-      // mel filter bank
-      for (int j = 0; j < num_bins_; ++j) {
-        float mel_energy = 0.0;
-        int s = bins_[j].first;
-        for (size_t k = 0; k < bins_[j].second.size(); ++k) {
-          mel_energy += bins_[j].second[k] * power[s + k];
-        }
-        // log
-        if (use_log_) {
-          if (mel_energy < 1e-20) mel_energy = 1e-20;
-          mel_energy = logf(mel_energy);
-        }
-        (*feat)[i * num_bins_ + j] = mel_energy;
-      }
-    }
-
-    return num_frames;
+  // Stateless thread-safe computation directly into caller-allocated buffer
+  // of size [NumFrames(num_samples) * num_bins()].
+  int ComputeStatelessToPtr(const float* wave, int num_samples,
+                            float* out_feat) const {
+    float pre_emphasis_state = 0.0f;
+    return ComputeImpl(wave, num_samples, out_feat, pre_emphasis_state);
   }
 
   int num_bins() const { return num_bins_; }
@@ -195,10 +178,170 @@ class Fbank {
   void reset() { pre_emphasis_state_ = 0.0f; }
 
  private:
+  int ComputeImpl(const float* wave, int num_samples, float* out_feat,
+                  float& pre_emphasis_state) const {
+    if (!wave || !out_feat || num_samples < frame_length_) return 0;
+    const int num_frames = NumFrames(num_samples);
+    const bool use_rfft = (fft_points_ >= 8 && half_fft_ >= 4);
+    const int num_power_bins = fft_points_ / 2;
+    const float inv_frame_len = 1.0f / static_cast<float>(frame_length_);
+
+    // Stack scratch for standard frame sizes (<= 1024 FFT points, e.g. 400-sample / 512-FFT)
+    // to eliminate all per-call heap allocations in the shared stateless path.
+    float stack_re[1024];
+    float stack_im[1024];
+    float stack_power[512];
+    std::vector<float> heap_re, heap_im, heap_power;
+    float* re = stack_re;
+    float* im = stack_im;
+    float* power = stack_power;
+    if (fft_points_ > 1024) {
+      heap_re.resize(fft_points_);
+      heap_im.resize(fft_points_);
+      heap_power.resize(num_power_bins);
+      re = heap_re.data();
+      im = heap_im.data();
+      power = heap_power.data();
+    }
+
+    for (int i = 0; i < num_frames; ++i) {
+      const float* frame = wave + i * frame_shift_;
+
+      // 1) Optional DC offset mean over the frame.
+      float mean = 0.0f;
+      if (remove_dc_offset_) {
+        for (int j = 0; j < frame_length_; ++j) mean += frame[j];
+        mean *= inv_frame_len;
+      }
+
+      if (use_rfft) {
+        // 2) Fused DC removal + pre-emphasis (preserving exact post-emphasis
+        //    last_post_emph before windowing) + Povey window + even/odd pack
+        //    into N/2 complex FFT input.
+        float prev = pre_emphasis_state;
+        const int pair_count = frame_length_ / 2;
+        if (pre_emphasis_) {
+          float last_post = prev;
+          for (int m = 0; m < pair_count; ++m) {
+            const int j0 = 2 * m;
+            const int j1 = j0 + 1;
+            const float c0 = frame[j0] - mean;
+            const float p0 = c0 - 0.97f * prev;
+            const float c1 = frame[j1] - mean;
+            const float p1 = c1 - 0.97f * c0;
+            prev = c1;
+            last_post = p1;
+            re[m] = p0 * window_[j0];
+            im[m] = p1 * window_[j1];
+          }
+          if (frame_length_ & 1) {
+            const int jlast = frame_length_ - 1;
+            const float cl = frame[jlast] - mean;
+            const float pl = cl - 0.97f * prev;
+            last_post = pl;
+            re[pair_count] = pl * window_[jlast];
+            im[pair_count] = 0.0f;
+          }
+          pre_emphasis_state = last_post;
+        } else {
+          for (int m = 0; m < pair_count; ++m) {
+            const int j0 = 2 * m;
+            const int j1 = j0 + 1;
+            re[m] = (frame[j0] - mean) * window_[j0];
+            im[m] = (frame[j1] - mean) * window_[j1];
+          }
+          if (frame_length_ & 1) {
+            const int jlast = frame_length_ - 1;
+            re[pair_count] = (frame[jlast] - mean) * window_[jlast];
+            im[pair_count] = 0.0f;
+          }
+        }
+        const int packed = (frame_length_ + 1) / 2;
+        if (packed < half_fft_) {
+          memset(re + packed, 0, sizeof(float) * (half_fft_ - packed));
+          memset(im + packed, 0, sizeof(float) * (half_fft_ - packed));
+        }
+
+        // 3) N/2-point complex FFT + real-FFT power spectrum unpack.
+        fft(half_bitrev_.data(), half_sintbl_.data(), re, im, half_fft_);
+
+        const float dc = re[0] + im[0];
+        power[0] = dc * dc;
+        const int quarter_fft = half_fft_ / 2;
+        for (int k = 1; k < quarter_fft; ++k) {
+          const int mk = half_fft_ - k;
+          const float ar = re[k];
+          const float ai = im[k];
+          const float br = re[mk];
+          const float bi = im[mk];
+          const float er = 0.5f * (ar + br);
+          const float ei = 0.5f * (ai - bi);
+          const float or_ = 0.5f * (ai + bi);
+          const float oi = 0.5f * (br - ar);
+          const float c = rfft_cos_[k];
+          const float s = rfft_sin_[k];
+          const float tr = c * or_ + s * oi;
+          const float ti = c * oi - s * or_;
+          const float r1 = er + tr;
+          const float i1 = ei + ti;
+          power[k] = r1 * r1 + i1 * i1;
+          const float r2 = er - tr;
+          const float i2 = ti - ei;
+          power[mk] = r2 * r2 + i2 * i2;
+        }
+        power[quarter_fft] =
+            re[quarter_fft] * re[quarter_fft] + im[quarter_fft] * im[quarter_fft];
+      } else {
+        // Fallback full complex FFT path for tiny fft_points_ < 4.
+        float prev = pre_emphasis_state;
+        for (int j = 0; j < frame_length_; ++j) {
+          float curr = frame[j] - mean;
+          float val = curr;
+          if (pre_emphasis_) {
+            val = curr - 0.97f * prev;
+            prev = curr;
+          }
+          re[j] = val * window_[j];
+          if (j == frame_length_ - 1 && pre_emphasis_) {
+            pre_emphasis_state = val;
+          }
+        }
+        memset(im, 0, sizeof(float) * fft_points_);
+        if (frame_length_ < fft_points_) {
+          memset(re + frame_length_, 0,
+                 sizeof(float) * (fft_points_ - frame_length_));
+        }
+        fft(bitrev_.data(), sintbl_.data(), re, im, fft_points_);
+        for (int j = 0; j < num_power_bins; ++j) {
+          power[j] = re[j] * re[j] + im[j] * im[j];
+        }
+      }
+
+      // 4) Mel filterbank + log energy.
+      float* dst = out_feat + static_cast<size_t>(i) * num_bins_;
+      for (int j = 0; j < num_bins_; ++j) {
+        float mel_energy = 0.0f;
+        const int s = bins_[j].first;
+        const std::vector<float>& w = bins_[j].second;
+        for (size_t k = 0; k < w.size(); ++k) {
+          mel_energy += w[k] * power[s + k];
+        }
+        if (use_log_) {
+          if (mel_energy < 1e-20f) mel_energy = 1e-20f;
+          mel_energy = logf(mel_energy);
+        }
+        dst[j] = mel_energy;
+      }
+    }
+
+    return num_frames;
+  }
+
   int num_bins_;
   int sample_rate_;
   int frame_length_, frame_shift_;
   int fft_points_;
+  int half_fft_ = 0;
   bool use_log_;
   bool remove_dc_offset_;
   bool pre_emphasis_;
@@ -213,6 +356,11 @@ class Fbank {
   std::vector<int> bitrev_;
   // trigonometric function table
   std::vector<float> sintbl_;
+  // N/2 real-to-complex FFT tables (immutable after construction)
+  std::vector<int> half_bitrev_;
+  std::vector<float> half_sintbl_;
+  std::vector<float> rfft_cos_;
+  std::vector<float> rfft_sin_;
 };
 
 }  // namespace vad

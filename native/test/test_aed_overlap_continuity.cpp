@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 static bool check_rc(int rc, const char* label) {
@@ -23,11 +24,12 @@ static bool check_rc(int rc, const char* label) {
     return true;
 }
 
-static AedCommittedFrame make_frame(float speech, float singing, float music) {
+static AedCommittedFrame make_frame(float speech, float singing, float music, float rms = 0.0f) {
     AedCommittedFrame f;
     f.speech = speech;
     f.singing = singing;
     f.music = music;
+    f.rms = rms;
     f.coverage = 1;
     return f;
 }
@@ -86,8 +88,9 @@ static OmniAedOverlapSegmenterCtx make_ctx(const OmniAedOverlapConfig& cfg) {
     ctx.committed_until_frame = 0;
     ctx.committed_base_frame = 0;
     ctx.committed_base_is_transcribable_continuation = false;
-    ctx.committed_base_speech_run_core = -1;
+    reset_speech_run_state(ctx.committed_base_speech_state);
     ctx.continuation_start_ms = -1;
+    ctx.continuation_event_mask = 0;
     ctx.emitted_until_ms = 0;
     ctx.emitted_padded_until_ms = 0;
     ctx.has_last_committed_frame = false;
@@ -1087,11 +1090,11 @@ static bool test_o_zero_coverage_internal_gap_continuity() {
         ctx.available_until_frame = 4;
         ctx.timeline.resize(4);
         /* Frame 0: pure music (0.9) */
-        ctx.timeline[0] = {0.0, 0.2, 0.9, 1.0, 1};
+        ctx.timeline[0] = {0.0, 0.2, 0.9, 0.0, 1.0, 1};
         /* Frames 1, 2: uncovered gap */
-        ctx.timeline[1] = {0.0, 0.0, 0.0, 0.0, 0};
-        ctx.timeline[2] = {0.0, 0.0, 0.0, 0.0, 0};
-        ctx.timeline[3] = {0.0, 0.2, 0.9, 1.0, 1};
+        ctx.timeline[1] = {0.0, 0.0, 0.0, 0.0, 0.0, 0};
+        ctx.timeline[2] = {0.0, 0.0, 0.0, 0.0, 0.0, 0};
+        ctx.timeline[3] = {0.0, 0.2, 0.9, 0.0, 1.0, 1};
         if (commit_aed_overlap_frames(&ctx, 1) != OMNI_OK) return false;
         /* Prune wipes committed_frames because there is no pending transcribable event */
         prune_committed_frames_before(&ctx, ctx.committed_until_frame);
@@ -1522,6 +1525,551 @@ static bool test_r_speech_hysteresis_recall_rejection_and_streaming_invariance()
     return true;
 }
 
+static bool test_s_bounded_hysteresis_pending_horizon_and_reset() {
+    OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+    cfg.min_speech_ms = 200;
+    cfg.merge_gap_ms = 0;
+
+    // S1: 12s (1200 frames) of continuous extend-band 0.35 with only 4 core frames.
+    // With W=500 frames (5.0s), committed_frames must remain bounded (<= 500 + step_frames)
+    // during streaming ingest, instead of growing unboundedly to 1200 frames.
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 40,   0.55f, 0.0f, 0.0f); // 4 core frames
+        push_frames(frames, 11960, 0.35f, 0.0f, 0.0f); // 11.96s extend-band
+        OmniAedOverlapSegmenterCtx ctx = make_ctx(cfg);
+        const int step = 50; // 500ms
+        size_t max_retained = 0;
+        for (int fed = 0; fed < (int)frames.size(); ) {
+            int take = step;
+            if (fed + take > (int)frames.size()) take = (int)frames.size() - fed;
+            for (int i = 0; i < take; ++i) ctx.committed_frames.push_back(frames[(size_t)(fed + i)]);
+            fed += take;
+            ctx.committed_until_frame = fed;
+            ctx.total_samples = (int64_t)fed * 160;
+            ctx.flushed = (fed == (int)frames.size());
+            OmniAedOnlineSegment* segs = nullptr; OmniAedOnlineEvent* evs = nullptr;
+            int sc = 0, ec = 0;
+            if (!check_rc(copy_aed_overlap_outputs(&ctx, &segs, &sc, &evs, &ec), "Test S1")) return false;
+            omni_free(segs); omni_free(evs);
+            if (ctx.committed_frames.size() > max_retained) max_retained = ctx.committed_frames.size();
+        }
+        if (max_retained > 550) {
+            fprintf(stderr, "FAIL Test S1: expected committed_frames bounded <=550, got %zu\n", max_retained);
+            return false;
+        }
+    }
+
+    // S2: Exact W-1 / W / W+1 boundary check (W=500 frames = 5000ms).
+    // Case A (W-1): 1st core at frame 0, 3 cores at frame 1..3, 5th core at frame 499 (diff=499 < 500) -> CONFIRMS!
+    // Case B (W):   1st core at frame 0, 3 cores at frame 1..3, 5th core at frame 500 (diff=500 >= 500) -> REJECTED!
+    // Case C (W+1): 1st core at frame 0, 3 cores at frame 1..3, 5th core at frame 501 (diff=501 >= 500) -> REJECTED!
+    const std::vector<int> steps = {0, 10, 30, 70, 250, 500};
+    for (int fifth_frame : {499, 500, 501}) {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 40, 0.55f, 0.0f, 0.0f); // frames 0..3
+        push_frames(frames, (fifth_frame - 4) * 10, 0.35f, 0.0f, 0.0f);
+        frames.push_back(make_frame(0.55f, 0.0f, 0.0f)); // frame fifth_frame
+        push_frames(frames, 200, 0.35f, 0.0f, 0.0f);
+        push_frames(frames, 500, 0.05f, 0.0f, 0.0f);
+        auto ref = run_step_schedule(cfg, frames, 0);
+        const bool expect_hit = (fifth_frame < 500);
+        if (expect_hit != !ref.empty()) {
+            fprintf(stderr, "FAIL Test S2 (fifth=%d): expected %s, got %zu seg(s)\n",
+                    fifth_frame, expect_hit ? "1 seg" : "0 segs", ref.size());
+            return false;
+        }
+        for (int st : steps) {
+            if (st == 0) continue;
+            auto got = run_step_schedule(cfg, frames, st);
+            if (got != ref) {
+                fprintf(stderr, "FAIL Test S2 invariance (fifth=%d, step=%dms): mismatch\n", fifth_frame, st);
+                return false;
+            }
+        }
+    }
+
+    // S3: Confirmed long run (>2*W) survives multiple prunes; reset clears state cleanly.
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 100,   0.55f, 0.0f, 0.0f);
+        push_frames(frames, 12000, 0.35f, 0.0f, 0.0f);
+        push_frames(frames, 500,   0.05f, 0.0f, 0.0f);
+        auto ref = run_step_schedule(cfg, frames, 0);
+        if (ref.size() != 1 || ref[0].first != 0 || ref[0].second != 12100) {
+            fprintf(stderr, "FAIL Test S3: expected [0, 12100), got %zu seg(s)\n", ref.size());
+            return false;
+        }
+        for (int st : steps) {
+            if (st == 0) continue;
+            auto got = run_step_schedule(cfg, frames, st);
+            if (got != ref) {
+                fprintf(stderr, "FAIL Test S3 invariance (step=%dms): mismatch\n", st);
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool test_t_energy_valley_hard_cut_and_streaming_invariance() {
+    OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+    cfg.max_chunk_ms = 20000;
+    cfg.hard_split_lookahead_ms = 0;
+    cfg.hard_split_pause_ms = 2000;
+    cfg.min_speech_ms = 200;
+
+    auto push_rms = [](std::vector<AedCommittedFrame>& v, int ms, float sp, float rms) {
+        for (int i = 0; i < ms / 10; ++i) v.push_back(make_frame(sp, 0.0f, 0.0f, rms));
+    };
+
+    // T1: 25s continuous speech with 100ms RMS dip [17500, 17600) -> cuts inside valley,
+    // zero audio dropped, identical across {0, 50, 250, 2000}ms step schedules.
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_rms(frames, 17500, 0.95f, 0.10f);
+        push_rms(frames, 100,   0.95f, 0.01f);
+        push_rms(frames, 7400,  0.95f, 0.10f);
+        auto ref = run_step_schedule(cfg, frames, 0);
+        if (ref.size() != 2 || ref[0].first != 0 ||
+            ref[0].second < 17520 || ref[0].second > 17580 ||
+            ref[1].first != ref[0].second || ref[1].second != 25000) {
+            fprintf(stderr, "FAIL Test T1: expected valley cut ~17550ms, got %zu seg(s)", ref.size());
+            if (ref.size() >= 2) fprintf(stderr, " [%d,%d)+[%d,%d)", ref[0].first, ref[0].second, ref[1].first, ref[1].second);
+            fprintf(stderr, "\n");
+            return false;
+        }
+        for (int st : {50, 250, 2000}) {
+            auto got = run_step_schedule(cfg, frames, st);
+            if (got != ref) {
+                fprintf(stderr, "FAIL Test T1 invariance (step=%dms)\n", st);
+                return false;
+            }
+        }
+    }
+
+    // T2: Flat energy & zero-RMS keep exact 20000ms hard cut.
+    for (float rms : {0.10f, 0.0f}) {
+        std::vector<AedCommittedFrame> frames;
+        push_rms(frames, 25000, 0.95f, rms);
+        auto r = run_step_schedule(cfg, frames, 0);
+        if (r.size() != 2 || r[0].second != 20000 || r[1].first != 20000) {
+            fprintf(stderr, "FAIL Test T2 (rms=%.2f): expected cut at 20000ms, got %d\n",
+                    rms, r.empty() ? -1 : r[0].second);
+            return false;
+        }
+    }
+
+    // T3: 130s continuous speech with varying confidence across hard cuts ->
+    // 1-shot vs 2000ms streaming produce identical segments AND full event sequences.
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_rms(frames, 30000, 0.95f, 0.10f);
+        push_rms(frames, 40000, 0.70f, 0.10f);
+        push_rms(frames, 60000, 0.85f, 0.10f);
+        OmniAedOverlapConfig c60 = cfg;
+        c60.max_chunk_ms = 60000;
+        struct FullEv {
+            int start_ms;
+            int end_ms;
+            int primary_kind;
+            uint32_t kind_mask;
+            float sp, sg, mu, conf;
+        };
+        struct FullResult {
+            bool ok;
+            std::vector<std::pair<int, int>> segs;
+            std::vector<FullEv> evs;
+        };
+        auto full_eq = [](const FullResult& a, const FullResult& b) {
+            if (!a.ok || !b.ok || a.segs != b.segs || a.evs.size() != b.evs.size()) return false;
+            for (size_t i = 0; i < a.evs.size(); ++i) {
+                const auto& x = a.evs[i];
+                const auto& y = b.evs[i];
+                if (x.start_ms != y.start_ms || x.end_ms != y.end_ms ||
+                    x.primary_kind != y.primary_kind || x.kind_mask != y.kind_mask ||
+                    std::fabs(x.sp - y.sp) > 1e-6f || std::fabs(x.sg - y.sg) > 1e-6f ||
+                    std::fabs(x.mu - y.mu) > 1e-6f || std::fabs(x.conf - y.conf) > 1e-6f) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto push_ev = [](std::vector<AedCommittedFrame>& v, int ms, float sp, float sg, float mu, float rms) {
+            for (int i = 0; i < ms / 10; ++i) v.push_back(make_frame(sp, sg, mu, rms));
+        };
+        auto run_full_ev = [&](const OmniAedOverlapConfig& c, const std::vector<AedCommittedFrame>& fs, int step_ms) {
+            FullResult res;
+            res.ok = true;
+            OmniAedOverlapSegmenterCtx ctx = make_ctx(c);
+            const int n = (int)fs.size();
+            const int step = step_ms > 0 ? step_ms / 10 : n;
+            for (int fed = 0; fed < n; ) {
+                int take = std::min(step, n - fed);
+                for (int i = 0; i < take; ++i) ctx.committed_frames.push_back(fs[(size_t)(fed + i)]);
+                fed += take;
+                ctx.committed_until_frame = fed;
+                ctx.total_samples = (int64_t)fed * 160;
+                ctx.flushed = (fed == n);
+                OmniAedOnlineSegment* segs = nullptr; OmniAedOnlineEvent* evs = nullptr;
+                int sc = 0, ec = 0;
+                int rc = copy_aed_overlap_outputs(&ctx, &segs, &sc, &evs, &ec);
+                if (rc != OMNI_OK) {
+                    fprintf(stderr, "FAIL copy_aed_overlap_outputs rc=%d\n", rc);
+                    res.ok = false;
+                    omni_free(segs); omni_free(evs);
+                    return res;
+                }
+                for (int s = 0; s < sc; ++s) {
+                    res.segs.push_back({(int)(segs[s].start * 1000.0f + 0.5f),
+                                        (int)(segs[s].end * 1000.0f + 0.5f)});
+                }
+                for (int e = 0; e < ec; ++e) {
+                    res.evs.push_back({
+                        (int)(evs[e].start * 1000.0f + 0.5f),
+                        (int)(evs[e].end * 1000.0f + 0.5f),
+                        evs[e].primary_kind,
+                        evs[e].kind_mask,
+                        evs[e].speech_confidence,
+                        evs[e].singing_confidence,
+                        evs[e].music_confidence,
+                        evs[e].confidence,
+                    });
+                }
+                omni_free(segs); omni_free(evs);
+            }
+            return res;
+        };
+        auto r0 = run_full_ev(c60, frames, 0);
+        auto r2 = run_full_ev(c60, frames, 2000);
+        if (!full_eq(r0, r2) || r0.segs.size() != 3) {
+            fprintf(stderr, "FAIL Test T3 (130s full event invariance): r0=%zu r2=%zu\n",
+                    r0.segs.size(), r2.segs.size());
+            return false;
+        }
+
+        // T4a (Codex P1-1): merged short silence gap [4200, 4300) inside continuation
+        // must yield identical event confidence across 1-shot vs streaming.
+        OmniAedOverlapConfig c4 = omni_aed_overlap_config_default();
+        c4.max_chunk_ms = 4000;
+        c4.hard_split_lookahead_ms = 0;
+        c4.hard_split_pause_ms = 2000;
+        c4.merge_gap_ms = 200;
+        c4.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> f_gap_conf;
+        push_rms(f_gap_conf, 4200, 0.90f, 0.10f);
+        push_rms(f_gap_conf, 100,  0.00f, 0.10f);
+        push_rms(f_gap_conf, 700,  0.90f, 0.10f);
+        auto gc0 = run_full_ev(c4, f_gap_conf, 0);
+        for (int st : {100, 500, 4100}) {
+            auto gc = run_full_ev(c4, f_gap_conf, st);
+            if (!full_eq(gc, gc0)) {
+                fprintf(stderr, "FAIL Test T4a (merged gap conf invariance, step=%dms)\n", st);
+                return false;
+            }
+        }
+
+        // T4b (Codex P1-2): energy valley lands right inside a merged short silence gap
+        // [3000, 3100) with max_chunk_ms=4000, merge_gap_ms=200. Both segments, event counts,
+        // masks, and confidences MUST match identically across 1-shot and streaming.
+        std::vector<AedCommittedFrame> f_val_gap;
+        push_rms(f_val_gap, 3000, 0.90f, 0.10f);
+        push_rms(f_val_gap, 100,  0.00f, 0.01f); // merged low-RMS silence valley
+        push_rms(f_val_gap, 1900, 0.90f, 0.10f);
+        auto vg0 = run_full_ev(c4, f_val_gap, 0);
+        for (int st : {100, 500, 3500, 4100}) {
+            auto vg = run_full_ev(c4, f_val_gap, st);
+            if (!full_eq(vg, vg0)) {
+                fprintf(stderr, "FAIL Test T4b (valley in merged gap, step=%dms): segs %zu vs %zu, evs %zu vs %zu\n",
+                        st, vg.segs.size(), vg0.segs.size(), vg.evs.size(), vg0.evs.size());
+                return false;
+            }
+        }
+
+        // T4c (Codex R2 P1 #1 & Claude R2): cross-label merged event cut inside the
+        // right transcribable shard: speech [0,3500), silence [3500,3600), singing [3600,5000).
+        // Seg 1 [0,4000) has speech+singing (mask=3, MIXED); Seg 2 [4000,5000) has singing only (mask=2).
+        std::vector<AedCommittedFrame> f_cross_fwd;
+        push_ev(f_cross_fwd, 3500, 0.90f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_cross_fwd, 100,  0.00f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_cross_fwd, 1400, 0.00f, 0.90f, 0.00f, 0.10f);
+        auto cf0 = run_full_ev(c4, f_cross_fwd, 0);
+        if (!cf0.ok || cf0.segs.size() != 2 || cf0.evs.size() != 2 ||
+            cf0.evs[0].kind_mask != 3 || cf0.evs[0].primary_kind != OMNI_AED_EVENT_MIXED ||
+            cf0.evs[1].kind_mask != 2 || cf0.evs[1].primary_kind != OMNI_AED_EVENT_SINGING) {
+            fprintf(stderr, "FAIL Test T4c baseline: segs=%zu evs=%zu m0=%u m1=%u\n",
+                    cf0.segs.size(), cf0.evs.size(),
+                    cf0.evs.size() > 0 ? cf0.evs[0].kind_mask : 0,
+                    cf0.evs.size() > 1 ? cf0.evs[1].kind_mask : 0);
+            return false;
+        }
+        for (int st : {100, 500, 3500, 4100}) {
+            auto cf = run_full_ev(c4, f_cross_fwd, st);
+            if (!full_eq(cf, cf0)) {
+                fprintf(stderr, "FAIL Test T4c (cross-label hard cut inside right shard, step=%dms): m0=%u m1=%u\n",
+                        st,
+                        cf.evs.size() > 0 ? cf.evs[0].kind_mask : 0,
+                        cf.evs.size() > 1 ? cf.evs[1].kind_mask : 0);
+                return false;
+            }
+        }
+
+        // T4d (Codex R2 P1 #2): future-label lookback across hard cut:
+        // speech [0,4200), silence [4200,4300), speech+singing [4300,5000).
+        // Seg 1 [0,4000) must stay speech only (mask=1); Seg 2 [4000,5000) has speech+singing (mask=3).
+        std::vector<AedCommittedFrame> f_cross_rev;
+        push_ev(f_cross_rev, 4200, 0.90f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_cross_rev, 100,  0.00f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_cross_rev, 700,  0.90f, 0.90f, 0.00f, 0.10f);
+        auto cr0 = run_full_ev(c4, f_cross_rev, 0);
+        if (!cr0.ok || cr0.segs.size() != 2 || cr0.evs.size() != 2 ||
+            cr0.evs[0].kind_mask != 1 || cr0.evs[0].primary_kind != OMNI_AED_EVENT_SPEECH ||
+            cr0.evs[1].kind_mask != 3 || cr0.evs[1].primary_kind != OMNI_AED_EVENT_MIXED) {
+            fprintf(stderr, "FAIL Test T4d baseline: segs=%zu evs=%zu m0=%u m1=%u\n",
+                    cr0.segs.size(), cr0.evs.size(),
+                    cr0.evs.size() > 0 ? cr0.evs[0].kind_mask : 0,
+                    cr0.evs.size() > 1 ? cr0.evs[1].kind_mask : 0);
+            return false;
+        }
+        for (int st : {100, 500, 4100}) {
+            auto cr = run_full_ev(c4, f_cross_rev, st);
+            if (!full_eq(cr, cr0)) {
+                fprintf(stderr, "FAIL Test T4d (future-label lookback across hard cut, step=%dms): m0=%u m1=%u\n",
+                        st,
+                        cr.evs.size() > 0 ? cr.evs[0].kind_mask : 0,
+                        cr.evs.size() > 1 ? cr.evs[1].kind_mask : 0);
+                return false;
+            }
+        }
+
+        // T4e: energy valley lands inside a cross-label merged gap:
+        // speech [0,3000), low-RMS silence [3000,3100), singing [3100,5000).
+        // Seg 1 must be speech only (mask=1), Seg 2 must be singing only (mask=2).
+        std::vector<AedCommittedFrame> f_cross_val;
+        push_ev(f_cross_val, 3000, 0.90f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_cross_val, 100,  0.00f, 0.00f, 0.00f, 0.01f);
+        push_ev(f_cross_val, 1900, 0.00f, 0.90f, 0.00f, 0.10f);
+        auto cv0 = run_full_ev(c4, f_cross_val, 0);
+        if (!cv0.ok || cv0.segs.size() != 2 || cv0.evs.size() != 2 ||
+            cv0.evs[0].kind_mask != 1 || cv0.evs[0].primary_kind != OMNI_AED_EVENT_SPEECH ||
+            cv0.evs[1].kind_mask != 2 || cv0.evs[1].primary_kind != OMNI_AED_EVENT_SINGING) {
+            fprintf(stderr, "FAIL Test T4e baseline: segs=%zu evs=%zu m0=%u m1=%u\n",
+                    cv0.segs.size(), cv0.evs.size(),
+                    cv0.evs.size() > 0 ? cv0.evs[0].kind_mask : 0,
+                    cv0.evs.size() > 1 ? cv0.evs[1].kind_mask : 0);
+            return false;
+        }
+        for (int st : {100, 500, 3500, 4100}) {
+            auto cv = run_full_ev(c4, f_cross_val, st);
+            if (!full_eq(cv, cv0)) {
+                fprintf(stderr, "FAIL Test T4e (cross-label valley in merged gap, step=%dms): m0=%u m1=%u\n",
+                        st,
+                        cv.evs.size() > 0 ? cv.evs[0].kind_mask : 0,
+                        cv.evs.size() > 1 ? cv.evs[1].kind_mask : 0);
+                return false;
+            }
+        }
+
+        // T4f (Codex R3 P1 #1): hard cut at 4000ms lands inside a 100ms singing
+        // event that was demoted by min_speech_ms=200:
+        // speech [0,3900), sil [3900,3950), singing [3950,4050), sil [4050,4100), speech [4100,5000).
+        // One-shot and streaming MUST agree: Seg 2 must NOT resurrect demoted singing (mask=1).
+        std::vector<AedCommittedFrame> f_demoted_cut;
+        push_ev(f_demoted_cut, 3900, 0.90f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_demoted_cut, 50,   0.00f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_demoted_cut, 100,  0.00f, 0.90f, 0.00f, 0.10f);
+        push_ev(f_demoted_cut, 50,   0.00f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_demoted_cut, 900,  0.90f, 0.00f, 0.00f, 0.10f);
+        auto dc0 = run_full_ev(c4, f_demoted_cut, 0);
+        if (!dc0.ok || dc0.segs.size() != 2 || dc0.evs.size() != 2 ||
+            dc0.evs[0].kind_mask != 1 || dc0.evs[1].kind_mask != 1) {
+            fprintf(stderr, "FAIL Test T4f baseline: segs=%zu evs=%zu m0=%u m1=%u\n",
+                    dc0.segs.size(), dc0.evs.size(),
+                    dc0.evs.size() > 0 ? dc0.evs[0].kind_mask : 0,
+                    dc0.evs.size() > 1 ? dc0.evs[1].kind_mask : 0);
+            return false;
+        }
+        for (int st : {100, 500, 4100}) {
+            auto dc = run_full_ev(c4, f_demoted_cut, st);
+            if (!full_eq(dc, dc0)) {
+                fprintf(stderr, "FAIL Test T4f (demoted singing cut, step=%dms): segs %zu vs %zu, evs %zu vs %zu, m1=%u\n",
+                        st, dc.segs.size(), dc0.segs.size(), dc.evs.size(), dc0.evs.size(),
+                        dc.evs.size() > 1 ? dc.evs[1].kind_mask : 0);
+                return false;
+            }
+        }
+
+        // T4g (Codex R3 P1 #2): short leading singing [0,100) immediately followed
+        // by unconfirmed speech [100,120) and continuing speech [120,420).
+        // Streaming MUST retain the leading 100ms singing until hysteresis confirms.
+        OmniAedOverlapConfig c_hyst = omni_aed_overlap_config_default();
+        c_hyst.min_speech_ms = 200;
+        c_hyst.pad_start_ms = 0;
+        c_hyst.pad_end_ms = 0;
+        std::vector<AedCommittedFrame> f_lead_sing;
+        push_ev(f_lead_sing, 100, 0.00f, 0.90f, 0.00f, 0.10f);
+        push_ev(f_lead_sing, 320, 0.90f, 0.00f, 0.00f, 0.10f);
+        auto ls0 = run_full_ev(c_hyst, f_lead_sing, 0);
+        if (!ls0.ok || ls0.segs.size() != 1 || ls0.segs[0].first != 0 || ls0.segs[0].second != 420) {
+            fprintf(stderr, "FAIL Test T4g baseline: segs=%zu [%d,%d)\n",
+                    ls0.segs.size(),
+                    ls0.segs.size() > 0 ? ls0.segs[0].first : -1,
+                    ls0.segs.size() > 0 ? ls0.segs[0].second : -1);
+            return false;
+        }
+        for (int st : {20, 50, 120}) {
+            auto ls = run_full_ev(c_hyst, f_lead_sing, st);
+            if (!full_eq(ls, ls0)) {
+                fprintf(stderr, "FAIL Test T4g (leading short singing before open speech, step=%dms): segs=%zu\n",
+                        st, ls.segs.size());
+                return false;
+            }
+        }
+
+        // T4h (Codex R4 P1): hard-cut slice [1000,2000) falls completely inside a
+        // merged silence gap [900,2100) before a later singing event [3100,3400).
+        // Pure-gap slice must use causal left-context mask (SPEECH=1), never future MIXED=3.
+        OmniAedOverlapConfig c_mg = omni_aed_overlap_config_default();
+        c_mg.max_chunk_ms = 1000;
+        c_mg.merge_gap_ms = 1500;
+        c_mg.hard_split_lookahead_ms = 0;
+        c_mg.hard_split_pause_ms = 2000;
+        c_mg.min_speech_ms = 200;
+        c_mg.pad_start_ms = 0;
+        c_mg.pad_end_ms = 0;
+        std::vector<AedCommittedFrame> f_pure_gap;
+        push_ev(f_pure_gap, 900,  0.90f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_pure_gap, 1200, 0.00f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_pure_gap, 900,  0.90f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_pure_gap, 100,  0.00f, 0.00f, 0.00f, 0.10f);
+        push_ev(f_pure_gap, 300,  0.00f, 0.90f, 0.00f, 0.10f);
+        auto pg0 = run_full_ev(c_mg, f_pure_gap, 0);
+        if (!pg0.ok || pg0.segs.size() != 4 || pg0.evs.size() != 4 ||
+            pg0.evs[1].start_ms != 1000 || pg0.evs[1].end_ms != 2000 ||
+            pg0.evs[0].kind_mask != 1 || pg0.evs[1].kind_mask != 1 ||
+            pg0.evs[2].kind_mask != 1 || pg0.evs[3].kind_mask != 2) {
+            fprintf(stderr, "FAIL Test T4h baseline: segs=%zu evs=%zu m1=%u m2=%u [%d,%d)\n",
+                    pg0.segs.size(), pg0.evs.size(),
+                    pg0.evs.size() > 1 ? pg0.evs[1].kind_mask : 0,
+                    pg0.evs.size() > 2 ? pg0.evs[2].kind_mask : 0,
+                    pg0.evs.size() > 1 ? pg0.evs[1].start_ms : -1,
+                    pg0.evs.size() > 1 ? pg0.evs[1].end_ms : -1);
+            return false;
+        }
+        for (int st : {100, 500, 1500, 2200, 3000}) {
+            auto pg = run_full_ev(c_mg, f_pure_gap, st);
+            if (!full_eq(pg, pg0)) {
+                fprintf(stderr, "FAIL Test T4h (pure merged-gap hard cut, step=%dms): segs=%zu m1=%u m2=%u\n",
+                        st, pg.segs.size(),
+                        pg.evs.size() > 1 ? pg.evs[1].kind_mask : 0,
+                        pg.evs.size() > 2 ? pg.evs[2].kind_mask : 0);
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static float compute_bounded_window_agc_gain(const float* pcm, int n) {
+    if (!pcm || n <= 0) return 1.0f;
+    double sq_sum = 0.0;
+    float peak_raw = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float raw = pcm[i];
+        if (!std::isfinite(raw)) return 1.0f;
+        float av = raw >= 0.0f ? raw : -raw;
+        if (av > peak_raw) peak_raw = av;
+        sq_sum += (double)raw * (double)raw;
+    }
+    float rms = (float)(std::sqrt(sq_sum / (double)n) * (1.0 / 32768.0));
+    float peak = peak_raw * (1.0f / 32768.0f);
+    return compute_agc_gain_from_stats(rms, peak, false);
+}
+
+static bool test_u_low_volume_agc_continuity_and_invariance() {
+    const int n = 16000;
+    // U1: Digital silence and sub-floor noise get unity gain.
+    {
+        std::vector<float> silence(n, 0.0f);
+        if (std::fabs(compute_bounded_window_agc_gain(silence.data(), n) - 1.0f) > 1e-6f) {
+            fprintf(stderr, "FAIL Test U1: silence must stay at gain 1.0\n");
+            return false;
+        }
+        std::vector<float> subfloor(n, 0.0001f * 32768.0f);
+        if (std::fabs(compute_bounded_window_agc_gain(subfloor.data(), n) - 1.0f) > 1e-6f) {
+            fprintf(stderr, "FAIL Test U1: sub-floor noise must stay at gain 1.0\n");
+            return false;
+        }
+    }
+
+    // U2: Continuity across kRmsCeiling (0.015) and floor ramp [0.00015, 0.00030].
+    {
+        std::vector<float> below(n, 0.0149f * 32768.0f);
+        std::vector<float> at(n,    0.0150f * 32768.0f);
+        float gb = compute_bounded_window_agc_gain(below.data(), n);
+        float ga = compute_bounded_window_agc_gain(at.data(), n);
+        if (ga != 1.0f || gb < 1.0f || gb > 1.02f) {
+            fprintf(stderr, "FAIL Test U2 (ceiling continuity): below=%.4f at=%.4f\n", gb, ga);
+            return false;
+        }
+        std::vector<float> mid(n, 0.000225f * 32768.0f);
+        std::vector<float> hi(n,  0.00030f * 32768.0f);
+        float gm = compute_bounded_window_agc_gain(mid.data(), n);
+        float gh = compute_bounded_window_agc_gain(hi.data(), n);
+        if (!(gm > 1.0f && gm < gh && gh <= 12.001f)) {
+            fprintf(stderr, "FAIL Test U2 (floor ramp): mid=%.4f hi=%.4f\n", gm, gh);
+            return false;
+        }
+    }
+
+    // U3: Single loud click caps gain to avoid clipping.
+    {
+        std::vector<float> quiet_with_click(n, 0.002f * 32768.0f);
+        quiet_with_click[100] = 0.25f * 32768.0f;
+        float gc = compute_bounded_window_agc_gain(quiet_with_click.data(), n);
+        if (gc > 1.01f) {
+            fprintf(stderr, "FAIL Test U3 (click cap): expected <=1.0, got %.4f\n", gc);
+            return false;
+        }
+    }
+
+    // U4: NaN safety & quiet signal boost.
+    {
+        std::vector<float> quiet(n, 0.0015f * 32768.0f);
+        float gq = compute_bounded_window_agc_gain(quiet.data(), n);
+        if (gq < 9.9f || gq > 10.1f) {
+            fprintf(stderr, "FAIL Test U4 (quiet boost): expected ~10.0x, got %.4f\n", gq);
+            return false;
+        }
+        quiet[5] = std::numeric_limits<float>::quiet_NaN();
+        if (compute_bounded_window_agc_gain(quiet.data(), n) != 1.0f) {
+            fprintf(stderr, "FAIL Test U4 (NaN): expected 1.0\n");
+            return false;
+        }
+    }
+
+    // U5: Public reset clears committed_base_speech_state (Codex D2 catch).
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        OmniAedOverlapSegmenterCtx ctx = make_ctx(cfg);
+        ctx.committed_base_speech_state.in_run = true;
+        ctx.committed_base_speech_state.confirmed = true;
+        ctx.committed_base_speech_state.core_count = 3;
+        ctx.committed_base_speech_state.core_frames[0] = 42;
+        reset_aed_overlap_state(&ctx);
+        if (ctx.committed_base_speech_state.in_run ||
+            ctx.committed_base_speech_state.confirmed ||
+            ctx.committed_base_speech_state.core_count != 0) {
+            fprintf(stderr, "FAIL Test U5: reset_aed_overlap_state must clear speech run state\n");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     int fails = 0;
     if (!test_a_sm_sgm_alternation_not_zeroed()) ++fails;
@@ -1542,6 +2090,9 @@ int main() {
     if (!test_p_subthreshold_speech_hump_not_excised()) ++fails;
     if (!test_q_singing_only_music_blip_uses_200ms_floor_while_speech_honors_min_speech()) ++fails;
     if (!test_r_speech_hysteresis_recall_rejection_and_streaming_invariance()) ++fails;
+    if (!test_s_bounded_hysteresis_pending_horizon_and_reset()) ++fails;
+    if (!test_t_energy_valley_hard_cut_and_streaming_invariance()) ++fails;
+    if (!test_u_low_volume_agc_continuity_and_invariance()) ++fails;
     if (fails > 0) {
         fprintf(stderr, "%d test(s) failed.\n", fails);
         return 1;

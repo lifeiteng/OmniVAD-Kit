@@ -766,7 +766,10 @@ def test_real_mp3_derived_composite_hard_splits_when_back_half_has_no_gap():
     assert len(segments) >= 2
     first, second = segments[0], segments[1]
     assert first.end - first.start <= 4.001
-    assert first.end == pytest.approx(first.start + 4.0, abs=0.04)
+    # With the energy-valley fallback, the no-AED-gap hard cut lands inside
+    # the real 0.45s silence valley (~2.2s) in the back half [2.03, 4.03]
+    # instead of blindly cutting at 4.03s, while preserving zero-gap continuity.
+    assert 2.0 <= first.end <= 2.6
     assert second.start == pytest.approx(first.end, abs=0.04)
 
 
