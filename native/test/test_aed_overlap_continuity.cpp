@@ -1706,7 +1706,7 @@ static bool test_t_energy_valley_hard_cut_and_streaming_invariance() {
             const int n = (int)fs.size();
             const int step = step_ms > 0 ? step_ms / 10 : n;
             for (int fed = 0; fed < n; ) {
-                int take = std::min(step, n - fed);
+                int take = (step < n - fed) ? step : (n - fed);
                 for (int i = 0; i < take; ++i) ctx.committed_frames.push_back(fs[(size_t)(fed + i)]);
                 fed += take;
                 ctx.committed_until_frame = fed;
