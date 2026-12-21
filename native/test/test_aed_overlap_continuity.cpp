@@ -86,6 +86,7 @@ static OmniAedOverlapSegmenterCtx make_ctx(const OmniAedOverlapConfig& cfg) {
     ctx.committed_until_frame = 0;
     ctx.committed_base_frame = 0;
     ctx.committed_base_is_transcribable_continuation = false;
+    ctx.committed_base_speech_run_core = -1;
     ctx.continuation_start_ms = -1;
     ctx.emitted_until_ms = 0;
     ctx.emitted_padded_until_ms = 0;
@@ -703,8 +704,11 @@ static bool test_k_natural_pause_with_boundary_decay_still_cuts_at_gap() {
     push_frames(frames, 9500, 0.95f, 0.0f, 0.0f);
 
     auto r_one = run_step_schedule(cfg, frames, 0);
-    if (r_one.size() < 2 || r_one[0].second != 12000 || r_one[1].first != 12500) {
-        fprintf(stderr, "FAIL Test K (natural pause decay): expected gap cut [12000, 12500), got seg0_end=%d seg1_start=%d\n",
+    // Speech-only dual-threshold hysteresis (extend = 0.6 * 0.50 = 0.30) absorbs
+    // the 20ms decay (0.48, 0.38) and 20ms onset (0.39, 0.47) frames into speech,
+    // leaving the clean natural silence pause [12020, 12480).
+    if (r_one.size() < 2 || r_one[0].second != 12020 || r_one[1].first != 12480) {
+        fprintf(stderr, "FAIL Test K (natural pause decay): expected gap cut [12020, 12480), got seg0_end=%d seg1_start=%d\n",
                 r_one.size() > 0 ? r_one[0].second : -1,
                 r_one.size() > 1 ? r_one[1].first : -1);
         return false;
@@ -723,8 +727,8 @@ static bool test_k_natural_pause_with_boundary_decay_still_cuts_at_gap() {
     push_frames(frames_music, 9500, 0.95f, 0.0f, 0.80f);
 
     auto r_music = run_step_schedule(cfg, frames_music, 0);
-    if (r_music.size() < 2 || r_music[0].second != 12000 || r_music[1].first != 12500) {
-        fprintf(stderr, "FAIL Test K2 (MUSIC shard pause decay): expected gap cut [12000, 12500), got seg0_end=%d seg1_start=%d\n",
+    if (r_music.size() < 2 || r_music[0].second != 12020 || r_music[1].first != 12480) {
+        fprintf(stderr, "FAIL Test K2 (MUSIC shard pause decay): expected gap cut [12020, 12480), got seg0_end=%d seg1_start=%d\n",
                 r_music.size() > 0 ? r_music[0].second : -1,
                 r_music.size() > 1 ? r_music[1].first : -1);
         return false;
@@ -1122,7 +1126,8 @@ static bool test_p_subthreshold_speech_hump_not_excised() {
 
     // P1: interior sub-threshold speech hump (modeled on a16z t=1624.15 "you know,")
     // Gap [12000, 12800) has mean 0.119 < 0.35 and peak 0.42 < 0.50,
-    // but contains 150ms interior hump at 0.42 (>= 0.6*thr). Must pick clean [14800, 15300).
+    // but contains 150ms interior hump at 0.42 (>= 0.5*thr). Must veto it and pick
+    // the clean gap [14820, 15280) (the two 20ms 0.42 shoulders are absorbed by hysteresis).
     {
         std::vector<AedCommittedFrame> frames;
         push_frames(frames, 12000, 0.95f, 0.0f, 0.0f);
@@ -1135,16 +1140,16 @@ static bool test_p_subthreshold_speech_hump_not_excised() {
         push_frames(frames, 20,    0.42f, 0.0f, 0.0f);
         push_frames(frames, 6000,  0.95f, 0.0f, 0.0f);
         auto r = run_step_schedule(cfg, frames, 0);
-        if (r.size() < 2 || r[0].second != 14800 || r[1].first != 15300) {
-            fprintf(stderr, "FAIL Test P1 (interior sub-threshold hump): expected [14800, 15300), got seg0_end=%d seg1_start=%d\n",
+        if (r.size() < 2 || r[0].second != 14820 || r[1].first != 15280) {
+            fprintf(stderr, "FAIL Test P1 (interior sub-threshold hump): expected [14820, 15280), got seg0_end=%d seg1_start=%d\n",
                     r.size() > 0 ? r[0].second : -1,
                     r.size() > 1 ? r[1].first : -1);
             return false;
         }
     }
 
-    // P2: excessive edge overhang (>100ms at >=0.5*thr) must veto [12000, 12600)
-    // and pick clean [14600, 15000).
+    // P2: speech-only hysteresis preserves the 150ms 0.38 speech tail inside seg0,
+    // leaving the clean 450ms silence [12150, 12600).
     {
         std::vector<AedCommittedFrame> frames;
         push_frames(frames, 12000, 0.95f, 0.0f, 0.0f);
@@ -1154,8 +1159,27 @@ static bool test_p_subthreshold_speech_hump_not_excised() {
         push_frames(frames, 400,   0.05f, 0.0f, 0.0f);
         push_frames(frames, 6000,  0.95f, 0.0f, 0.0f);
         auto r = run_step_schedule(cfg, frames, 0);
+        if (r.size() < 2 || r[0].second != 12150 || r[1].first != 12600) {
+            fprintf(stderr, "FAIL Test P2 (speech tail hysteresis): expected [12150, 12600), got seg0_end=%d seg1_start=%d\n",
+                    r.size() > 0 ? r[0].second : -1,
+                    r.size() > 1 ? r[1].first : -1);
+            return false;
+        }
+    }
+
+    // P2b: singing overhang (150ms at singing=0.38, speech-only hysteresis does NOT apply)
+    // must still be vetoed by Fix A's kMaxEdgeOverhangFrames and pick clean [14600, 15000).
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 12000, 0.0f, 0.95f, 0.0f);
+        push_frames(frames, 150,   0.0f, 0.38f, 0.0f);
+        push_frames(frames, 450,   0.0f, 0.05f, 0.0f);
+        push_frames(frames, 2000,  0.0f, 0.95f, 0.0f);
+        push_frames(frames, 400,   0.0f, 0.05f, 0.0f);
+        push_frames(frames, 6000,  0.0f, 0.95f, 0.0f);
+        auto r = run_step_schedule(cfg, frames, 0);
         if (r.size() < 2 || r[0].second != 14600 || r[1].first != 15000) {
-            fprintf(stderr, "FAIL Test P2 (excessive edge overhang): expected [14600, 15000), got seg0_end=%d seg1_start=%d\n",
+            fprintf(stderr, "FAIL Test P2b (singing edge overhang): expected [14600, 15000), got seg0_end=%d seg1_start=%d\n",
                     r.size() > 0 ? r[0].second : -1,
                     r.size() > 1 ? r[1].first : -1);
             return false;
@@ -1164,7 +1188,8 @@ static bool test_p_subthreshold_speech_hump_not_excised() {
 
     // P3: soft 110ms edge tail decaying 0.48 -> 0.26 (only 4 frames >= 0.30,
     // 7 frames at 0.26 attached to left edge before dropping < 0.20),
-    // modeled on DQacCB9tDaw [73.33, 74.61]. Must STILL be accepted as clean gap.
+    // modeled on DQacCB9tDaw [73.33, 74.61]. Hysteresis absorbs the 4 frames >= 0.30
+    // into seg0, and the remaining gap [12040, 12910) must STILL be accepted.
     {
         std::vector<AedCommittedFrame> frames;
         push_frames(frames, 12000, 0.95f, 0.0f, 0.0f);
@@ -1178,8 +1203,8 @@ static bool test_p_subthreshold_speech_hump_not_excised() {
         push_frames(frames, 400,   0.05f, 0.0f, 0.0f);
         push_frames(frames, 6000,  0.95f, 0.0f, 0.0f);
         auto r = run_step_schedule(cfg, frames, 0);
-        if (r.size() < 2 || r[0].second != 12000 || r[1].first != 12910) {
-            fprintf(stderr, "FAIL Test P3 (soft 110ms decay tail): expected [12000, 12910), got seg0_end=%d seg1_start=%d\n",
+        if (r.size() < 2 || r[0].second != 12040 || r[1].first != 12910) {
+            fprintf(stderr, "FAIL Test P3 (soft 110ms decay tail): expected [12040, 12910), got seg0_end=%d seg1_start=%d\n",
                     r.size() > 0 ? r[0].second : -1,
                     r.size() > 1 ? r[1].first : -1);
             return false;
@@ -1253,6 +1278,250 @@ static bool test_q_singing_only_music_blip_uses_200ms_floor_while_speech_honors_
     return true;
 }
 
+static bool test_r_speech_hysteresis_recall_rejection_and_streaming_invariance() {
+    auto run_full_check = [](const OmniAedOverlapConfig& cfg,
+                             const std::vector<AedCommittedFrame>& frames,
+                             const std::vector<int>& steps,
+                             const char* label,
+                             std::vector<std::pair<int, int>>* out_ref = nullptr) -> bool {
+        auto ref = run_step_schedule(cfg, frames, 0);
+        if (out_ref) *out_ref = ref;
+        for (int step_ms : steps) {
+            if (step_ms == 0) continue;
+            auto got = run_step_schedule(cfg, frames, step_ms);
+            if (got != ref) {
+                fprintf(stderr, "FAIL Test R (%s, step=%dms): got %zu seg(s) vs ref %zu seg(s)",
+                        label, step_ms, got.size(), ref.size());
+                if (!got.empty()) fprintf(stderr, " got[0]=[%d,%d)", got[0].first, got[0].second);
+                if (!ref.empty()) fprintf(stderr, " ref[0]=[%d,%d)", ref[0].first, ref[0].second);
+                fprintf(stderr, "\n");
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const std::vector<int> steps = {0, 10, 20, 30, 50, 70, 110, 250, 500};
+
+    // R1: Quiet / heavy-BGM speech with [0.35] onset, dip, and offset tail around 5 core frames.
+    // Must produce a single segment covering the entire extended span [500, 1010).
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.min_speech_ms = 200;
+        cfg.merge_gap_ms = 0;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 500, 0.05f, 0.0f, 0.0f);
+        push_frames(frames, 80,  0.35f, 0.0f, 0.0f);  // onset extend [500, 580)
+        push_frames(frames, 50,  0.55f, 0.0f, 0.0f);  // 5 core frames [580, 630)
+        push_frames(frames, 150, 0.35f, 0.0f, 0.0f);  // mid-utterance dip [630, 780)
+        push_frames(frames, 50,  0.60f, 0.0f, 0.0f);  // 5 core frames [780, 830)
+        push_frames(frames, 80,  0.35f, 0.0f, 0.0f);  // offset tail [830, 910)
+        push_frames(frames, 500, 0.05f, 0.0f, 0.0f);
+        std::vector<std::pair<int, int>> ref;
+        if (!run_full_check(cfg, frames, steps, "R1 recall+invariance", &ref)) return false;
+        if (ref.size() != 1 || ref[0].first != 500 || ref[0].second != 910) {
+            fprintf(stderr, "FAIL Test R1: expected [500, 910), got %zu seg(s)", ref.size());
+            if (!ref.empty()) fprintf(stderr, " [%d, %d)", ref[0].first, ref[0].second);
+            fprintf(stderr, "\n");
+            return false;
+        }
+    }
+
+    // R2: Pure-music blip with only 4 core frames (< 5) inside [0.35] shoulders -> rejected.
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 500, 0.05f, 0.05f, 0.90f);
+        push_frames(frames, 200, 0.35f, 0.05f, 0.90f);
+        push_frames(frames, 40,  0.55f, 0.05f, 0.90f); // 4 core frames
+        push_frames(frames, 200, 0.35f, 0.05f, 0.90f);
+        push_frames(frames, 500, 0.05f, 0.05f, 0.90f);
+        std::vector<std::pair<int, int>> ref;
+        if (!run_full_check(cfg, frames, steps, "R2 music reject+invariance", &ref)) return false;
+        if (!ref.empty()) {
+            fprintf(stderr, "FAIL Test R2: expected 0 segs, got %zu seg(s)\n", ref.size());
+            return false;
+        }
+    }
+
+    // R3a: Onset ramp + 4+1 core frames split across ingest boundaries.
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.min_speech_ms = 200;
+        cfg.pad_start_ms = 100;
+        cfg.pad_end_ms = 100;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.85f, 0.0f, 0.0f);
+        push_frames(frames, 300,  0.05f, 0.0f, 0.0f);
+        push_frames(frames, 120,  0.35f, 0.0f, 0.0f); // ramp before 2nd utterance
+        push_frames(frames, 40,   0.55f, 0.0f, 0.0f); // 4 core frames
+        push_frames(frames, 10,   0.55f, 0.0f, 0.0f); // 5th core frame
+        push_frames(frames, 200,  0.80f, 0.0f, 0.0f);
+        push_frames(frames, 500,  0.05f, 0.0f, 0.0f);
+        std::vector<std::pair<int, int>> ref;
+        if (!run_full_check(cfg, frames, steps, "R3a padded ramp split", &ref)) return false;
+        if (ref.size() != 1 || ref[0].first != 0 || ref[0].second != 1770) {
+            // 1000..1300 gap is 300ms (< hard_split_pause=2000ms), merged into one segment
+            // Wait: verify it actually merged with the 2nd utterance starting at 1300
+            if (ref.size() != 1 || ref[0].second < 1670) {
+                fprintf(stderr, "FAIL Test R3a: expected merged seg ending >=1670, got %zu seg(s)\n", ref.size());
+                return false;
+            }
+        }
+    }
+
+    // R3b: Segment end followed by >hard_split_pause gap + [0.35] onset ramp with padding.
+    // Guarantees undecided trailing [0.35] ramp is NOT treated as confirmed silence.
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.hard_split_pause_ms = 500;
+        cfg.min_speech_ms = 200;
+        cfg.pad_start_ms = 100;
+        cfg.pad_end_ms = 100;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 600, 0.85f, 0.0f, 0.0f);
+        push_frames(frames, 550, 0.05f, 0.0f, 0.0f); // silence [600, 1150)
+        push_frames(frames, 180, 0.35f, 0.0f, 0.0f); // onset ramp [1150, 1330)
+        push_frames(frames, 250, 0.80f, 0.0f, 0.0f); // speech [1330, 1580)
+        push_frames(frames, 500, 0.05f, 0.0f, 0.0f);
+        std::vector<std::pair<int, int>> ref;
+        if (!run_full_check(cfg, frames, steps, "R3b pause+padded onset ramp", &ref)) return false;
+        if (ref.size() != 2 || ref[0].second != 700 || ref[1].first != 1050) {
+            fprintf(stderr, "FAIL Test R3b: expected seg0_end=700 seg1_start=1050, got %zu seg(s)\n", ref.size());
+            return false;
+        }
+    }
+
+    // R3c: Hard cut inside speech followed by [0.35] offset tail (continuation carry).
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.max_chunk_ms = 2000;
+        cfg.hard_split_lookahead_ms = 0;
+        cfg.hard_split_pause_ms = 1000;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 2000, 0.90f, 0.0f, 0.0f);
+        push_frames(frames, 250,  0.35f, 0.0f, 0.0f); // offset tail after hard cut
+        push_frames(frames, 500,  0.05f, 0.0f, 0.0f);
+        std::vector<std::pair<int, int>> ref;
+        if (!run_full_check(cfg, frames, steps, "R3c hard cut speech tail", &ref)) return false;
+        if (ref.size() != 2 || ref[0].second != 2000 || ref[1].first != 2000 || ref[1].second != 2250) {
+            fprintf(stderr, "FAIL Test R3c: expected {{0,2000},{2000,2250}}, got %zu seg(s)\n", ref.size());
+            return false;
+        }
+    }
+
+    // R3d: Hard cut inside singing-only followed by [0.35] speech noise -> speech bit NOT falsely promoted.
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.max_chunk_ms = 2000;
+        cfg.hard_split_lookahead_ms = 0;
+        cfg.hard_split_pause_ms = 1000;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 2100, 0.10f, 0.85f, 0.80f);
+        push_frames(frames, 250,  0.35f, 0.05f, 0.80f);
+        push_frames(frames, 500,  0.05f, 0.05f, 0.80f);
+        std::vector<std::pair<int, int>> ref;
+        if (!run_full_check(cfg, frames, steps, "R3d singing cut no speech leak", &ref)) return false;
+        if (ref.size() != 2 || ref[0].first != 0 || ref[0].second != 2000 ||
+            ref[1].first != 2000 || ref[1].second != 2100) {
+            fprintf(stderr, "FAIL Test R3d: expected {{0,2000},{2000,2100}}, got %zu seg(s)", ref.size());
+            if (ref.size() >= 2) fprintf(stderr, " seg1=[%d,%d)", ref[1].first, ref[1].second);
+            fprintf(stderr, "\n");
+            return false;
+        }
+    }
+
+    // R3e (Claude N2): short singing span (<min_speech_ms) immediately followed by
+    // singing overlapping an undecided [0.35] speech ramp must NOT be dropped mid-stream.
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 300, 0.05f, 0.05f, 0.80f);
+        push_frames(frames, 150, 0.05f, 0.85f, 0.80f); // singing < 200ms
+        push_frames(frames, 150, 0.35f, 0.85f, 0.80f); // singing + undecided speech ramp
+        push_frames(frames, 150, 0.05f, 0.85f, 0.80f); // singing continues
+        push_frames(frames, 500, 0.05f, 0.05f, 0.80f);
+        std::vector<std::pair<int, int>> ref;
+        if (!run_full_check(cfg, frames, steps, "R3e singing+open speech ramp", &ref)) return false;
+        if (ref.size() != 1 || ref[0].first != 300 || ref[0].second != 750) {
+            fprintf(stderr, "FAIL Test R3e: expected [300,750), got %zu seg(s)", ref.size());
+            if (!ref.empty()) fprintf(stderr, " [%d,%d)", ref[0].first, ref[0].second);
+            fprintf(stderr, "\n");
+            return false;
+        }
+    }
+
+    // R4: Edge cases (min_speech_ms=0, min_speech_ms=30, speech_threshold=0/NaN/1.1).
+    {
+        // min_speech_ms=0: 1 core frame + extend accepted.
+        OmniAedOverlapConfig c0 = omni_aed_overlap_config_default();
+        c0.min_speech_ms = 0;
+        std::vector<AedCommittedFrame> f1;
+        push_frames(f1, 200, 0.05f, 0.0f, 0.0f);
+        push_frames(f1, 40,  0.35f, 0.0f, 0.0f);
+        push_frames(f1, 10,  0.55f, 0.0f, 0.0f);
+        push_frames(f1, 40,  0.35f, 0.0f, 0.0f);
+        push_frames(f1, 200, 0.05f, 0.0f, 0.0f);
+        auto r0 = run_step_schedule(c0, f1, 0);
+        if (r0.size() != 1 || r0[0].first != 200 || r0[0].second != 290) {
+            fprintf(stderr, "FAIL Test R4 (min_speech_ms=0): expected [200,290), got %zu seg(s)\n", r0.size());
+            return false;
+        }
+
+        // min_speech_ms=30: 3 core frames + extend accepted.
+        OmniAedOverlapConfig c30 = omni_aed_overlap_config_default();
+        c30.min_speech_ms = 30;
+        std::vector<AedCommittedFrame> f3;
+        push_frames(f3, 200, 0.05f, 0.0f, 0.0f);
+        push_frames(f3, 30,  0.35f, 0.0f, 0.0f);
+        push_frames(f3, 30,  0.55f, 0.0f, 0.0f);
+        push_frames(f3, 30,  0.35f, 0.0f, 0.0f);
+        push_frames(f3, 200, 0.05f, 0.0f, 0.0f);
+        auto r30 = run_step_schedule(c30, f3, 0);
+        if (r30.size() != 1 || r30[0].first != 200 || r30[0].second != 290) {
+            fprintf(stderr, "FAIL Test R4 (min_speech_ms=30): expected [200,290), got %zu seg(s)\n", r30.size());
+            return false;
+        }
+
+        // speech_threshold=0.0f: all non-negative speech accepted.
+        OmniAedOverlapConfig ct0 = omni_aed_overlap_config_default();
+        ct0.speech_threshold = 0.0f;
+        std::vector<AedCommittedFrame> ft0;
+        push_frames(ft0, 300, 0.0f, 0.0f, 0.0f);
+        auto rt0 = run_step_schedule(ct0, ft0, 0);
+        if (rt0.size() != 1 || rt0[0].first != 0 || rt0[0].second != 300) {
+            fprintf(stderr, "FAIL Test R4 (thr=0): expected [0,300), got %zu seg(s)\n", rt0.size());
+            return false;
+        }
+
+        // speech_threshold=NaN -> 0 segments.
+        OmniAedOverlapConfig cnan = omni_aed_overlap_config_default();
+        cnan.speech_threshold = std::numeric_limits<float>::quiet_NaN();
+        std::vector<AedCommittedFrame> fhi;
+        push_frames(fhi, 500, 0.95f, 0.0f, 0.0f);
+        auto rnan = run_step_schedule(cnan, fhi, 0);
+        if (!rnan.empty()) {
+            fprintf(stderr, "FAIL Test R4 (thr=NaN): expected 0 segs, got %zu\n", rnan.size());
+            return false;
+        }
+
+        // speech_threshold=1.1f -> 0 segments.
+        OmniAedOverlapConfig c11 = omni_aed_overlap_config_default();
+        c11.speech_threshold = 1.1f;
+        auto r11 = run_step_schedule(c11, fhi, 0);
+        if (!r11.empty()) {
+            fprintf(stderr, "FAIL Test R4 (thr=1.1): expected 0 segs, got %zu\n", r11.size());
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     int fails = 0;
     if (!test_a_sm_sgm_alternation_not_zeroed()) ++fails;
@@ -1272,6 +1541,7 @@ int main() {
     if (!test_o_zero_coverage_internal_gap_continuity()) ++fails;
     if (!test_p_subthreshold_speech_hump_not_excised()) ++fails;
     if (!test_q_singing_only_music_blip_uses_200ms_floor_while_speech_honors_min_speech()) ++fails;
+    if (!test_r_speech_hysteresis_recall_rejection_and_streaming_invariance()) ++fails;
     if (fails > 0) {
         fprintf(stderr, "%d test(s) failed.\n", fails);
         return 1;

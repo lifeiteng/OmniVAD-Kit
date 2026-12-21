@@ -2086,6 +2086,7 @@ struct OmniAedOverlapSegmenterCtx {
     int64_t committed_until_frame;
     int64_t committed_base_frame;
     bool committed_base_is_transcribable_continuation;
+    int committed_base_speech_run_core;
     int continuation_start_ms;
     std::vector<AedCommittedFrame> committed_frames;
 
@@ -2198,6 +2199,7 @@ static OmniAedOverlapSegmenterHandle init_aed_overlap_ctx(
     ctx->committed_until_frame = 0;
     ctx->committed_base_frame = 0;
     ctx->committed_base_is_transcribable_continuation = false;
+    ctx->committed_base_speech_run_core = -1;
     ctx->continuation_start_ms = -1;
     ctx->emitted_until_ms = 0;
     ctx->emitted_padded_until_ms = 0;
@@ -2516,12 +2518,38 @@ static int commit_aed_overlap_frames(OmniAedOverlapSegmenterCtx* ctx, int64_t co
     return OMNI_OK;
 }
 
-static uint32_t mask_for_frame(const AedCommittedFrame& f, const OmniAedOverlapConfig& cfg) {
+static uint32_t mask_for_frame_with_speech(
+    const AedCommittedFrame& f,
+    const OmniAedOverlapConfig& cfg,
+    bool speech_on)
+{
     uint32_t mask = 0;
-    if (f.speech >= cfg.speech_threshold) mask |= AED_MASK_SPEECH;
+    if (speech_on) mask |= AED_MASK_SPEECH;
     if (f.singing >= cfg.singing_threshold) mask |= AED_MASK_SINGING;
     if (f.music >= cfg.music_threshold) mask |= AED_MASK_MUSIC;
     return mask;
+}
+
+static int speech_hysteresis_min_core_frames(const OmniAedOverlapConfig& cfg) {
+    if (cfg.min_speech_ms <= 0) return 1;
+    int min_frames = (cfg.min_speech_ms / 10) + ((cfg.min_speech_ms % 10) != 0 ? 1 : 0);
+    if (min_frames < 1) min_frames = 1;
+    return min_frames < 5 ? min_frames : 5;
+}
+
+static float speech_hysteresis_extend_threshold(const OmniAedOverlapConfig& cfg) {
+    return 0.6f * cfg.speech_threshold;
+}
+
+static int first_unconfirmed_trailing_start_ms(const std::vector<AedExtractedEvent>& events) {
+    int earliest = -1;
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (!events[i].unconfirmed_trailing) continue;
+        if (earliest < 0 || events[i].start_ms < earliest) {
+            earliest = events[i].start_ms;
+        }
+    }
+    return earliest;
 }
 
 static int count_mask_bits(uint32_t mask) {
@@ -2856,28 +2884,88 @@ static void merge_event_confidence_weighted(AedExtractedEvent& dst, const AedExt
 /* otherwise; GCC/Clang only warn C4190). */
 extern "C++" {
 
+struct AedSpeechHysteresisGate {
+    std::vector<uint8_t> speech_on;
+    int open_start;
+};
+
+/* Speech-only dual-threshold hysteresis over contiguous >= extend_thr runs.
+ * Uses explicit >= comparisons so NaN thresholds or probabilities never promote.
+ * When !flushed, an unconfirmed trailing run is flagged via open_start so
+ * streaming ingest steps stay invariant across chunk boundaries. */
+static AedSpeechHysteresisGate gate_aed_speech_hysteresis(
+    const std::vector<AedCommittedFrame>& frames,
+    const OmniAedOverlapConfig& cfg,
+    int carry_core,
+    bool flushed)
+{
+    AedSpeechHysteresisGate gate;
+    gate.speech_on.assign(frames.size(), 0);
+    gate.open_start = -1;
+
+    const float core_thr = cfg.speech_threshold;
+    const float ext_thr = speech_hysteresis_extend_threshold(cfg);
+    const int need = speech_hysteresis_min_core_frames(cfg);
+    const int n = (int)frames.size();
+
+    for (int i = 0; i < n;) {
+        if (!(frames[(size_t)i].speech >= ext_thr)) {
+            ++i;
+            continue;
+        }
+        int cores = (i == 0 && carry_core >= 0) ? carry_core : 0;
+        int j = i;
+        while (j < n && (frames[(size_t)j].speech >= ext_thr)) {
+            if (frames[(size_t)j].speech >= core_thr && cores < need) {
+                ++cores;
+            }
+            ++j;
+        }
+        if (cores >= need) {
+            std::fill(gate.speech_on.begin() + i, gate.speech_on.begin() + j, (uint8_t)1);
+        } else if (j == n && !flushed) {
+            gate.open_start = i;
+        }
+        i = j;
+    }
+    return gate;
+}
+
 static std::vector<AedExtractedEvent> extract_aed_overlap_events(
     const std::vector<AedCommittedFrame>& frames,
     int64_t base_frame,
     const OmniAedOverlapConfig& cfg,
     int real_duration_ms,
     bool flushed,
-    bool first_event_is_transcribable_continuation)
+    bool first_event_is_transcribable_continuation,
+    int base_speech_run_core = -1)
 {
     std::vector<AedExtractedEvent> events;
     if (frames.empty()) return events;
 
+    AedSpeechHysteresisGate gate = gate_aed_speech_hysteresis(
+        frames, cfg, base_speech_run_core, flushed);
+
     int start = 0;
-    uint32_t current = mask_for_frame(frames[0], cfg);
+    uint32_t current = mask_for_frame_with_speech(frames[0], cfg, gate.speech_on[0] != 0);
+    bool current_open = (gate.open_start >= 0 && 0 >= gate.open_start);
     for (int i = 1; i < (int)frames.size(); ++i) {
-        uint32_t mask = mask_for_frame(frames[(size_t)i], cfg);
-        if (mask != current) {
-            events.push_back(make_event_from_frames(frames, base_frame, start, i, current, real_duration_ms, flushed));
+        uint32_t mask = mask_for_frame_with_speech(frames[(size_t)i], cfg, gate.speech_on[(size_t)i] != 0);
+        bool is_open = (gate.open_start >= 0 && i >= gate.open_start);
+        if (mask != current || is_open != current_open) {
+            AedExtractedEvent ev = make_event_from_frames(frames, base_frame, start, i, current, real_duration_ms, flushed);
+            ev.unconfirmed_trailing = current_open;
+            events.push_back(ev);
             start = i;
             current = mask;
+            current_open = is_open;
         }
     }
-    events.push_back(make_event_from_frames(frames, base_frame, start, (int)frames.size(), current, real_duration_ms, flushed));
+    {
+        AedExtractedEvent ev = make_event_from_frames(frames, base_frame, start, (int)frames.size(), current, real_duration_ms, flushed);
+        ev.unconfirmed_trailing = current_open;
+        events.push_back(ev);
+    }
 
     /* Apply min_speech_ms to each contiguous transcribable span (speech|singing),
      * NOT per 3-bit mask shard. Otherwise alternating SM/SGM shards under BGM
@@ -2886,17 +2974,23 @@ static std::vector<AedExtractedEvent> extract_aed_overlap_events(
      * short speech split across ingest boundaries is never prematurely dropped. */
     size_t span_i = 0;
     while (span_i < events.size()) {
-        if (!is_transcribable_mask(events[span_i].mask)) {
+        if (!is_transcribable_mask(events[span_i].mask) || events[span_i].unconfirmed_trailing) {
             ++span_i;
             continue;
         }
         size_t span_end = span_i;
         while (span_end + 1 < events.size() &&
-               is_transcribable_mask(events[span_end + 1].mask)) {
+               is_transcribable_mask(events[span_end + 1].mask) &&
+               !events[span_end + 1].unconfirmed_trailing) {
             ++span_end;
         }
         const bool is_continuation_span = (span_i == 0 && first_event_is_transcribable_continuation);
-        const bool is_open_trailing_span = (!flushed && span_end + 1 == events.size());
+        const bool touches_open_transcribable =
+            (!flushed && span_end + 1 < events.size() &&
+             events[span_end + 1].unconfirmed_trailing &&
+             is_transcribable_mask(events[span_end + 1].mask));
+        const bool is_open_trailing_span =
+            (!flushed && span_end + 1 == events.size()) || touches_open_transcribable;
         bool span_has_speech = false;
         for (size_t k = span_i; k <= span_end; ++k) {
             if ((events[k].mask & AED_MASK_SPEECH) != 0) {
@@ -3112,6 +3206,25 @@ static void prune_committed_frames_before(OmniAedOverlapSegmenterCtx* ctx, int64
 
     int64_t remove_count = cutoff_frame - ctx->committed_base_frame;
     if (remove_count <= 0) return;
+    int64_t actual_remove = remove_count < (int64_t)ctx->committed_frames.size()
+        ? remove_count
+        : (int64_t)ctx->committed_frames.size();
+    if (actual_remove > 0) {
+        const float core_thr = ctx->config.speech_threshold;
+        const float ext_thr = speech_hysteresis_extend_threshold(ctx->config);
+        const int need = speech_hysteresis_min_core_frames(ctx->config);
+        int rc = ctx->committed_base_speech_run_core;
+        for (int64_t k = 0; k < actual_remove; ++k) {
+            const float s = ctx->committed_frames[(size_t)k].speech;
+            if (s >= ext_thr) {
+                if (rc < 0) rc = 0;
+                if (s >= core_thr && rc < need) ++rc;
+            } else {
+                rc = -1;
+            }
+        }
+        ctx->committed_base_speech_run_core = rc;
+    }
     if (remove_count >= (int64_t)ctx->committed_frames.size()) {
         ctx->committed_frames.clear();
         ctx->committed_base_frame = cutoff_frame;
@@ -3128,6 +3241,7 @@ static void prune_aed_overlap_history(
     OmniAedOverlapSegmenterCtx* ctx,
     const std::vector<AedExtractedEvent>& events)
 {
+    int open_ms = first_unconfirmed_trailing_start_ms(events);
     bool has_pending_transcribable = false;
     for (size_t i = 0; i < events.size(); ++i) {
         if (is_transcribable_mask(events[i].mask) && events[i].end_ms > ctx->emitted_until_ms) {
@@ -3137,13 +3251,20 @@ static void prune_aed_overlap_history(
     }
 
     if (!has_pending_transcribable) {
-        prune_committed_frames_before(ctx, ctx->committed_until_frame);
+        int64_t target_frame = ctx->committed_until_frame;
+        if (open_ms >= 0 && (int64_t)(open_ms / 10) < target_frame) {
+            target_frame = (int64_t)(open_ms / 10);
+        }
+        prune_committed_frames_before(ctx, target_frame);
         ctx->committed_base_is_transcribable_continuation = false;
         ctx->continuation_start_ms = -1;
         return;
     }
 
     int64_t cutoff_frame = ctx->emitted_until_ms / 10;
+    if (open_ms >= 0 && (int64_t)(open_ms / 10) < cutoff_frame) {
+        cutoff_frame = (int64_t)(open_ms / 10);
+    }
     int cutoff_ms = (int)(cutoff_frame * 10);
     bool cutoff_splits_transcribable = (ctx->continuation_start_ms >= 0);
     if (!cutoff_splits_transcribable) {
@@ -3235,7 +3356,9 @@ static int copy_aed_overlap_outputs(
         ctx->config,
         real_duration_ms,
         ctx->flushed,
-        ctx->committed_base_is_transcribable_continuation);
+        ctx->committed_base_is_transcribable_continuation,
+        ctx->committed_base_speech_run_core);
+    const int open_ms = first_unconfirmed_trailing_start_ms(all_events);
     std::vector<AedExtractedSegment> all_segments = build_aed_overlap_segments(
         all_events,
         ctx->config,
@@ -3278,6 +3401,9 @@ static int copy_aed_overlap_outputs(
                 ctx->config.pad_start_ms);
         } else if (!ctx->flushed) {
             int confirmed_until_ms = (int)(ctx->committed_until_frame * 10);
+            if (open_ms >= 0 && open_ms < confirmed_until_ms) {
+                confirmed_until_ms = open_ms;
+            }
             int confirmed_gap_ms = confirmed_until_ms - seg.end_ms;
             /* A new transcribable run can be hidden until it reaches
              * min_speech_ms (or 200ms for singing-only music blips when

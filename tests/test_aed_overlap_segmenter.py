@@ -497,8 +497,13 @@ def test_streaming_padding_waits_for_min_speech_lookahead_before_full_right_pad(
         segmenter.close()
 
     assert first_emit_input_time is not None
-    min_safe_emit_time = raw_segments[0].end + 0.35 + 0.35 + 0.2
+    full_segments, _ = _run_segmenter(
+        audio, 1600, pad_start_seconds=0.35, pad_end_seconds=0.35, **common
+    )
+    first_emit_result = full_segments[0]
+    min_safe_emit_time = min(raw_segments[0].end + 0.35 + 0.35, raw_segments[1].start) + 0.2
     assert first_emit_input_time >= min_safe_emit_time
+    assert first_emit_result.end <= raw_segments[1].start
 
 
 def test_streaming_full_padding_emits_before_flush_when_confirmed_gap_is_sufficient():
