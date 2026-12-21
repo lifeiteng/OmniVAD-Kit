@@ -262,6 +262,48 @@ if(Threads_FOUND)
     target_link_libraries(test_stream_vad_clone_config PRIVATE Threads::Threads)
 endif()
 
+# Test: AED overlap continuity, cross-ingest/prune state, safe cuts, spanning-event padding
+# (includes src/omnivad.cpp directly, so link ncnn + fft.cc without omnivad_static).
+add_executable(test_aed_overlap_continuity
+    test/test_aed_overlap_continuity.cpp
+    ${FRONTEND_SRCS}
+)
+target_include_directories(test_aed_overlap_continuity PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+if(NOT ncnn_FOUND AND NCNN_INCLUDE_DIR)
+    target_include_directories(test_aed_overlap_continuity PRIVATE
+        ${NCNN_INCLUDE_DIR}
+        ${NCNN_INCLUDE_DIR}/ncnn
+    )
+endif()
+if(ncnn_FOUND)
+    target_link_libraries(test_aed_overlap_continuity PRIVATE ncnn)
+else()
+    target_link_libraries(test_aed_overlap_continuity PRIVATE ${NCNN_LIB})
+endif()
+if(TARGET OpenMP::OpenMP_CXX)
+    target_link_libraries(test_aed_overlap_continuity PRIVATE OpenMP::OpenMP_CXX)
+endif()
+if(MSVC)
+    target_compile_options(test_aed_overlap_continuity PRIVATE /EHsc)
+else()
+    target_compile_options(test_aed_overlap_continuity PRIVATE -fexceptions)
+endif()
+if(Threads_FOUND)
+    target_link_libraries(test_aed_overlap_continuity PRIVATE Threads::Threads)
+endif()
+if(NOT WIN32)
+    target_link_libraries(test_aed_overlap_continuity PRIVATE m)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME test_chunking COMMAND test_chunking)
+    add_test(NAME test_aed_overlap_continuity COMMAND test_aed_overlap_continuity)
+endif()
+
 # --------------------------------------------------------------------------- #
 #  Install                                                                     #
 # --------------------------------------------------------------------------- #

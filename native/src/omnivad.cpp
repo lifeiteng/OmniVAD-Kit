@@ -2048,6 +2048,9 @@ struct AedExtractedEvent {
     float singing_confidence;
     float music_confidence;
     float confidence;
+    float peak_speech_confidence;
+    float peak_singing_confidence;
+    bool unconfirmed_trailing;
 };
 
 struct AedExtractedSegment {
@@ -2055,6 +2058,7 @@ struct AedExtractedSegment {
     int end_ms;
     int event_start_idx;
     int event_count;
+    bool hard_cut_no_gap;
 };
 
 struct AedSplitCandidate {
@@ -2082,6 +2086,7 @@ struct OmniAedOverlapSegmenterCtx {
     int64_t committed_until_frame;
     int64_t committed_base_frame;
     bool committed_base_is_transcribable_continuation;
+    int continuation_start_ms;
     std::vector<AedCommittedFrame> committed_frames;
 
     int emitted_until_ms;
@@ -2191,6 +2196,7 @@ static OmniAedOverlapSegmenterHandle init_aed_overlap_ctx(
     ctx->committed_until_frame = 0;
     ctx->committed_base_frame = 0;
     ctx->committed_base_is_transcribable_continuation = false;
+    ctx->continuation_start_ms = -1;
     ctx->emitted_until_ms = 0;
     ctx->emitted_padded_until_ms = 0;
     ctx->flushed = false;
@@ -2321,6 +2327,7 @@ static void reset_aed_overlap_state(OmniAedOverlapSegmenterCtx* ctx) {
     ctx->committed_base_frame = 0;
     ctx->committed_base_is_transcribable_continuation = false;
     ctx->committed_frames.clear();
+    ctx->continuation_start_ms = -1;
     ctx->emitted_until_ms = 0;
     ctx->emitted_padded_until_ms = 0;
     ctx->flushed = false;
@@ -2489,7 +2496,9 @@ static AedSplitCandidate find_longest_aed_internal_gap(
     int event_start_idx,
     int event_end_idx,
     int current_start_ms,
-    int max_end_ms)
+    int max_end_ms,
+    float speech_threshold,
+    float singing_threshold)
 {
     AedSplitCandidate best;
     best.valid = false;
@@ -2503,20 +2512,28 @@ static AedSplitCandidate find_longest_aed_internal_gap(
     /* Prefer cuts near the max boundary; front-half gaps create short chunks
      * with too little language context for downstream transcription. */
     int min_gap_start_ms = current_start_ms + (max_end_ms - current_start_ms) / 2;
+    const float max_safe_speech = speech_threshold * 0.7f;
+    const float max_safe_singing = singing_threshold * 0.7f;
+    const int kNearTieMs = 20;
 
     int transcribable_remaining = 0;
     for (int j = event_start_idx; j <= event_end_idx; ++j) {
-        if (is_transcribable_mask(events[(size_t)j].mask)) {
+        if (is_transcribable_mask(events[(size_t)j].mask) &&
+            !events[(size_t)j].unconfirmed_trailing) {
             ++transcribable_remaining;
         }
     }
 
+    std::vector<AedSplitCandidate> candidates;
+    int max_duration_ms = -1;
     bool has_transcribable_before = false;
     int i = event_start_idx;
     while (i <= event_end_idx) {
         if (is_transcribable_mask(events[(size_t)i].mask)) {
-            has_transcribable_before = true;
-            --transcribable_remaining;
+            if (!events[(size_t)i].unconfirmed_trailing) {
+                has_transcribable_before = true;
+                --transcribable_remaining;
+            }
             ++i;
             continue;
         }
@@ -2530,29 +2547,89 @@ static AedSplitCandidate find_longest_aed_internal_gap(
 
         bool has_transcribable_after = transcribable_remaining > 0;
 
+        /* Reject any candidate run that either:
+         *  (1) contains any non-finite or >=threshold speech/singing frame
+         *      (e.g. a min_speech_ms-demoted blip compacted into silence), OR
+         *  (2) has elevated run-level duration-weighted mean confidence
+         *      (>= 0.7 * threshold).
+         * Natural pause onset/offset decay frames in [0.7*thr, thr) — even when
+         * split into a separate MUSIC-mask shard — do not veto a genuine
+         * low-mean silence gap. */
+        bool safe_to_excise = true;
+        double speech_weighted = 0.0;
+        double singing_weighted = 0.0;
+        double dur_sum = 0.0;
+        for (int k = run_start; k <= run_end; ++k) {
+            const AedExtractedEvent& g = events[(size_t)k];
+            int d = g.end_ms - g.start_ms;
+            if (d <= 0) continue;
+            if (!std::isfinite(g.peak_speech_confidence) ||
+                !std::isfinite(g.peak_singing_confidence) ||
+                !std::isfinite(g.speech_confidence) ||
+                !std::isfinite(g.singing_confidence) ||
+                !(g.peak_speech_confidence < speech_threshold) ||
+                !(g.peak_singing_confidence < singing_threshold)) {
+                safe_to_excise = false;
+                break;
+            }
+            speech_weighted += (double)g.speech_confidence * (double)d;
+            singing_weighted += (double)g.singing_confidence * (double)d;
+            dur_sum += (double)d;
+        }
+        if (safe_to_excise && dur_sum > 0.0) {
+            const double mean_sp = speech_weighted / dur_sum;
+            const double mean_sg = singing_weighted / dur_sum;
+            if (!std::isfinite(mean_sp) || !std::isfinite(mean_sg) ||
+                !(mean_sp < (double)max_safe_speech) ||
+                !(mean_sg < (double)max_safe_singing)) {
+                safe_to_excise = false;
+            }
+        }
+
         const AedExtractedEvent& first = events[(size_t)run_start];
         const AedExtractedEvent& last = events[(size_t)run_end];
         int run_start_ms = first.start_ms;
         int run_end_ms = last.end_ms;
         int duration_ms = run_end_ms - run_start_ms;
-        int best_duration_ms = best.valid ? best.end_ms - best.start_ms : -1;
 
-        if (has_transcribable_before &&
+        if (safe_to_excise &&
+            has_transcribable_before &&
             has_transcribable_after &&
             run_start_ms >= min_gap_start_ms &&
-            run_start_ms <= max_end_ms &&
-            duration_ms > best_duration_ms) {
-            best.valid = true;
-            best.run_start_idx = run_start;
-            best.run_end_idx = run_end;
-            best.start_ms = run_start_ms;
-            best.end_ms = run_end_ms;
+            run_start_ms <= max_end_ms) {
+            AedSplitCandidate cand;
+            cand.valid = true;
+            cand.run_start_idx = run_start;
+            cand.run_end_idx = run_end;
+            cand.start_ms = run_start_ms;
+            cand.end_ms = run_end_ms;
+            candidates.push_back(cand);
+            if (duration_ms > max_duration_ms) {
+                max_duration_ms = duration_ms;
+            }
         }
 
         i = run_end + 1;
     }
 
+    /* Two-pass near-tie selection: pick the latest safe gap within kNearTieMs
+     * of the global maximum safe duration (prevents non-transitive chaining). */
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        const AedSplitCandidate& cand = candidates[ci];
+        int duration_ms = cand.end_ms - cand.start_ms;
+        if (duration_ms >= max_duration_ms - kNearTieMs &&
+            (!best.valid || cand.start_ms > best.start_ms)) {
+            best = cand;
+        }
+    }
+
     return best;
+}
+
+static float peak_max_nan_sticky(float a, float b) {
+    if (std::isnan(a)) return a;
+    if (std::isnan(b)) return b;
+    return a > b ? a : b;
 }
 
 static AedExtractedEvent make_event_from_frames(
@@ -2578,24 +2655,40 @@ static AedExtractedEvent make_event_from_frames(
     double speech = 0.0;
     double singing = 0.0;
     double music = 0.0;
+    float peak_speech = 0.0f;
+    float peak_singing = 0.0f;
     int count = end_frame - start_frame;
     for (int i = start_frame; i < end_frame; ++i) {
-        speech += frames[(size_t)i].speech;
-        singing += frames[(size_t)i].singing;
+        const float sp = frames[(size_t)i].speech;
+        const float sg = frames[(size_t)i].singing;
+        speech += sp;
+        singing += sg;
         music += frames[(size_t)i].music;
+        if (i == start_frame) {
+            peak_speech = sp;
+            peak_singing = sg;
+        } else {
+            peak_speech = peak_max_nan_sticky(peak_speech, sp);
+            peak_singing = peak_max_nan_sticky(peak_singing, sg);
+        }
     }
     if (count > 0) {
         ev.speech_confidence = (float)(speech / count);
         ev.singing_confidence = (float)(singing / count);
         ev.music_confidence = (float)(music / count);
+        ev.peak_speech_confidence = peak_speech;
+        ev.peak_singing_confidence = peak_singing;
     } else {
         ev.speech_confidence = 0.0f;
         ev.singing_confidence = 0.0f;
         ev.music_confidence = 0.0f;
+        ev.peak_speech_confidence = 0.0f;
+        ev.peak_singing_confidence = 0.0f;
     }
     ev.confidence = ev.speech_confidence;
     if (ev.singing_confidence > ev.confidence) ev.confidence = ev.singing_confidence;
     if (ev.music_confidence > ev.confidence) ev.confidence = ev.music_confidence;
+    ev.unconfirmed_trailing = false;
     return ev;
 }
 
@@ -2616,6 +2709,10 @@ static void merge_event_confidence_weighted(AedExtractedEvent& dst, const AedExt
         (dst.singing_confidence * (float)dst_ms + src.singing_confidence * (float)src_ms) / (float)total_ms;
     dst.music_confidence =
         (dst.music_confidence * (float)dst_ms + src.music_confidence * (float)src_ms) / (float)total_ms;
+    dst.peak_speech_confidence =
+        peak_max_nan_sticky(dst.peak_speech_confidence, src.peak_speech_confidence);
+    dst.peak_singing_confidence =
+        peak_max_nan_sticky(dst.peak_singing_confidence, src.peak_singing_confidence);
     update_event_confidence(dst);
 }
 
@@ -2647,24 +2744,47 @@ static std::vector<AedExtractedEvent> extract_aed_overlap_events(
     }
     events.push_back(make_event_from_frames(frames, base_frame, start, (int)frames.size(), current, real_duration_ms, flushed));
 
-    for (size_t i = 0; i < events.size(); ++i) {
-        if (is_transcribable_mask(events[i].mask)) {
-            /* A pruned first event can be the tail of a longer event already
-             * emitted before a max-chunk split. Do not reclassify that tail as
-             * silence only because the remaining slice is short. */
-            if (i == 0 && first_event_is_transcribable_continuation) {
-                continue;
-            }
-            if (events[i].end_ms - events[i].start_ms < cfg.min_speech_ms) {
-                events[i].mask = 0;
-                events[i].primary_kind = OMNI_AED_EVENT_SILENCE;
+    /* Apply min_speech_ms to each contiguous transcribable span (speech|singing),
+     * NOT per 3-bit mask shard. Otherwise alternating SM/SGM shards under BGM
+     * (each <200ms despite continuous high-confidence speech) get zeroed into
+     * fake silence gaps. Also keep an open trailing span when !flushed so
+     * short speech split across ingest boundaries is never prematurely dropped. */
+    size_t span_i = 0;
+    while (span_i < events.size()) {
+        if (!is_transcribable_mask(events[span_i].mask)) {
+            ++span_i;
+            continue;
+        }
+        size_t span_end = span_i;
+        while (span_end + 1 < events.size() &&
+               is_transcribable_mask(events[span_end + 1].mask)) {
+            ++span_end;
+        }
+        const bool is_continuation_span = (span_i == 0 && first_event_is_transcribable_continuation);
+        const bool is_open_trailing_span = (!flushed && span_end + 1 == events.size());
+        const int span_ms = events[span_end].end_ms - events[span_i].start_ms;
+        if (!is_continuation_span && span_ms < cfg.min_speech_ms) {
+            if (is_open_trailing_span) {
+                /* Keep pending frames across ingest boundaries without letting an
+                 * unconfirmed sub-min_speech blip trigger forced cuts or gap merges. */
+                for (size_t k = span_i; k <= span_end; ++k) {
+                    events[k].unconfirmed_trailing = true;
+                }
+            } else {
+                for (size_t k = span_i; k <= span_end; ++k) {
+                    events[k].mask = 0;
+                    events[k].primary_kind = OMNI_AED_EVENT_SILENCE;
+                }
             }
         }
+        span_i = span_end + 1;
     }
 
     std::vector<AedExtractedEvent> compacted;
     for (size_t i = 0; i < events.size(); ++i) {
-        if (!compacted.empty() && compacted.back().mask == events[i].mask) {
+        if (!compacted.empty() &&
+            compacted.back().mask == events[i].mask &&
+            compacted.back().unconfirmed_trailing == events[i].unconfirmed_trailing) {
             merge_event_confidence_weighted(compacted.back(), events[i]);
             compacted.back().end_ms = events[i].end_ms;
         } else {
@@ -2685,7 +2805,8 @@ static std::vector<AedExtractedEvent> extract_aed_overlap_events(
             (mergeable_silence_gap || mergeable_music_gap) &&
             i + 1 < events.size() &&
             is_transcribable_mask(merged.back().mask) &&
-            is_transcribable_mask(events[i + 1].mask)) {
+            is_transcribable_mask(events[i + 1].mask) &&
+            !events[i + 1].unconfirmed_trailing) {
             AedExtractedEvent next = events[i + 1];
             merge_event_confidence_weighted(merged.back(), next);
             merged.back().end_ms = next.end_ms;
@@ -2702,7 +2823,9 @@ static std::vector<AedExtractedEvent> extract_aed_overlap_events(
 static std::vector<AedExtractedSegment> build_aed_overlap_segments(
     const std::vector<AedExtractedEvent>& events,
     const OmniAedOverlapConfig& cfg,
-    bool flushed)
+    bool flushed,
+    bool first_event_is_transcribable_continuation = false,
+    int forced_continuation_start_ms = -1)
 {
     std::vector<AedExtractedSegment> segments;
     int current_start = -1;
@@ -2713,13 +2836,30 @@ static std::vector<AedExtractedSegment> build_aed_overlap_segments(
 
     for (int i = 0; i < (int)events.size(); ++i) {
         const AedExtractedEvent& ev = events[(size_t)i];
+        if (!flushed && ev.unconfirmed_trailing) {
+            break;
+        }
         bool transcribable = is_transcribable_mask(ev.mask);
+        if (current_start < 0 && i == 0 && first_event_is_transcribable_continuation &&
+            forced_continuation_start_ms >= 0 && !transcribable) {
+            /* A prior hard cut landed inside a rejected gap; keep its exact
+             * start boundary instead of skipping to the next transcribable event. */
+            current_start = forced_continuation_start_ms;
+            current_event_start = 0;
+            current_event_count = 1;
+            last_transcribable_end = ev.end_ms;
+            is_continuation = true;
+            continue;
+        }
         if (transcribable) {
             if (current_start < 0) {
-                current_start = ev.start_ms;
+                current_start = (i == 0 && first_event_is_transcribable_continuation &&
+                                 forced_continuation_start_ms >= 0)
+                    ? forced_continuation_start_ms
+                    : ev.start_ms;
                 current_event_start = i;
                 current_event_count = 0;
-                is_continuation = false;
+                is_continuation = (i == 0 && first_event_is_transcribable_continuation);
             }
             current_event_count++;
             last_transcribable_end = ev.end_ms;
@@ -2736,12 +2876,15 @@ static std::vector<AedExtractedSegment> build_aed_overlap_segments(
                     current_event_start,
                     i,
                     current_start,
-                    current_start + cfg.max_chunk_ms);
+                    current_start + cfg.max_chunk_ms,
+                    cfg.speech_threshold,
+                    cfg.singing_threshold);
                 seg.end_ms = gap.valid ? gap.start_ms : current_start + cfg.max_chunk_ms;
                 seg.event_start_idx = current_event_start;
                 seg.event_count = gap.valid
                     ? gap.run_start_idx - current_event_start
                     : current_event_count;
+                seg.hard_cut_no_gap = !gap.valid;
                 segments.push_back(seg);
                 /* The following segment may be the tail of the same long
                  * transcribable event, so preserve it even when the remaining
@@ -2769,6 +2912,7 @@ static std::vector<AedExtractedSegment> build_aed_overlap_segments(
                 seg.end_ms = last_transcribable_end;
                 seg.event_start_idx = current_event_start;
                 seg.event_count = current_event_count;
+                seg.hard_cut_no_gap = false;
                 if (seg.end_ms > seg.start_ms &&
                     (is_continuation || seg.end_ms - seg.start_ms >= cfg.min_speech_ms)) {
                     segments.push_back(seg);
@@ -2788,6 +2932,7 @@ static std::vector<AedExtractedSegment> build_aed_overlap_segments(
         seg.end_ms = last_transcribable_end;
         seg.event_start_idx = current_event_start;
         seg.event_count = current_event_count;
+        seg.hard_cut_no_gap = false;
         if (is_continuation || seg.end_ms - seg.start_ms >= cfg.min_speech_ms) {
             segments.push_back(seg);
         }
@@ -2831,19 +2976,30 @@ static void prune_aed_overlap_history(
     if (!has_pending_transcribable) {
         prune_committed_frames_before(ctx, ctx->committed_until_frame);
         ctx->committed_base_is_transcribable_continuation = false;
+        ctx->continuation_start_ms = -1;
         return;
     }
 
     int64_t cutoff_frame = ctx->emitted_until_ms / 10;
     int cutoff_ms = (int)(cutoff_frame * 10);
-    bool cutoff_splits_transcribable = false;
-    for (size_t i = 0; i < events.size(); ++i) {
-        const AedExtractedEvent& ev = events[i];
-        if (is_transcribable_mask(ev.mask) &&
-            ev.start_ms < cutoff_ms &&
-            ev.end_ms > cutoff_ms) {
-            cutoff_splits_transcribable = true;
-            break;
+    bool cutoff_splits_transcribable = (ctx->continuation_start_ms >= 0);
+    if (!cutoff_splits_transcribable) {
+        for (size_t i = 0; i < events.size(); ++i) {
+            const AedExtractedEvent& ev = events[i];
+            if (!is_transcribable_mask(ev.mask)) continue;
+            if (ev.start_ms < cutoff_ms && ev.end_ms > cutoff_ms) {
+                cutoff_splits_transcribable = true;
+                break;
+            }
+            /* Adjacent transcribable shards switching mask right at cutoff_ms are
+             * still part of one continuous transcribable span. */
+            if (ev.end_ms == cutoff_ms &&
+                i + 1 < events.size() &&
+                is_transcribable_mask(events[i + 1].mask) &&
+                events[i + 1].start_ms == cutoff_ms) {
+                cutoff_splits_transcribable = true;
+                break;
+            }
         }
     }
     int64_t old_base_frame = ctx->committed_base_frame;
@@ -2880,7 +3036,14 @@ static int next_transcribable_event_start_ms(
 {
     /* extract_aed_overlap_events() returns events in chronological order. */
     for (size_t i = 0; i < events.size(); ++i) {
-        if (events[i].start_ms >= after_ms && is_transcribable_mask(events[i].mask)) {
+        if (!is_transcribable_mask(events[i].mask)) continue;
+        if (events[i].unconfirmed_trailing) continue;
+        /* A transcribable event spanning across a hard-cut boundary leaves zero
+         * gap; forbid borrowing right padding across it. */
+        if (events[i].start_ms < after_ms && events[i].end_ms > after_ms) {
+            return after_ms;
+        }
+        if (events[i].start_ms >= after_ms) {
             return events[i].start_ms;
         }
     }
@@ -2911,7 +3074,11 @@ static int copy_aed_overlap_outputs(
         ctx->flushed,
         ctx->committed_base_is_transcribable_continuation);
     std::vector<AedExtractedSegment> all_segments = build_aed_overlap_segments(
-        all_events, ctx->config, ctx->flushed);
+        all_events,
+        ctx->config,
+        ctx->flushed,
+        ctx->committed_base_is_transcribable_continuation,
+        ctx->continuation_start_ms);
 
     std::vector<OmniAedOnlineSegment> segments;
     std::vector<OmniAedOnlineEvent> events;
@@ -2928,7 +3095,11 @@ static int copy_aed_overlap_outputs(
 
         int padded_end = seg.end_ms + ctx->config.pad_end_ms;
         int next_start_ms = -1;
-        if (si + 1 < all_segments.size()) {
+        if (seg.hard_cut_no_gap) {
+            /* A zero-gap hard cut (even inside a rejected gap) forbids borrowing
+             * right padding across the cut boundary. */
+            next_start_ms = seg.end_ms;
+        } else if (si + 1 < all_segments.size()) {
             next_start_ms = all_segments[si + 1].start_ms;
         } else {
             next_start_ms = next_transcribable_event_start_ms(all_events, seg.end_ms);
@@ -2984,6 +3155,7 @@ static int copy_aed_overlap_outputs(
         segments.push_back(out);
         if (seg.end_ms > ctx->emitted_until_ms) ctx->emitted_until_ms = seg.end_ms;
         if (padded_end > ctx->emitted_padded_until_ms) ctx->emitted_padded_until_ms = padded_end;
+        ctx->continuation_start_ms = seg.hard_cut_no_gap ? seg.end_ms : -1;
     }
 
     prune_aed_overlap_history(ctx, all_events);

@@ -40,6 +40,8 @@ extern "C" {
   #define OMNIVAD_API __declspec(dllexport)
 #elif defined(_WIN32) && defined(OMNIVAD_IMPORT)
   #define OMNIVAD_API __declspec(dllimport)
+#elif defined(_WIN32)
+  #define OMNIVAD_API
 #else
   #define OMNIVAD_API __attribute__((visibility("default")))
 #endif
