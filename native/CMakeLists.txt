@@ -172,7 +172,13 @@ foreach(_target omnivad omnivad_static)
     endif()
 endforeach()
 
-set_target_properties(omnivad_static PROPERTIES OUTPUT_NAME omnivad)
+if(MSVC)
+    # On MSVC, both a static library and a DLL import library default to
+    # `omnivad.lib`, which collides under Ninja/single-config generators.
+    set_target_properties(omnivad_static PROPERTIES OUTPUT_NAME omnivad_static)
+else()
+    set_target_properties(omnivad_static PROPERTIES OUTPUT_NAME omnivad)
+endif()
 
 # Shared library version
 set_target_properties(omnivad PROPERTIES
