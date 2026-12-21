@@ -2091,6 +2091,8 @@ struct OmniAedOverlapSegmenterCtx {
 
     int emitted_until_ms;
     int emitted_padded_until_ms;
+    bool has_last_committed_frame;
+    AedCommittedFrame last_committed_frame;
     bool flushed;
 };
 
@@ -2199,6 +2201,11 @@ static OmniAedOverlapSegmenterHandle init_aed_overlap_ctx(
     ctx->continuation_start_ms = -1;
     ctx->emitted_until_ms = 0;
     ctx->emitted_padded_until_ms = 0;
+    ctx->has_last_committed_frame = false;
+    ctx->last_committed_frame.speech = 0.0f;
+    ctx->last_committed_frame.singing = 0.0f;
+    ctx->last_committed_frame.music = 0.0f;
+    ctx->last_committed_frame.coverage = 0;
     ctx->flushed = false;
     set_out_error(out_error, OMNI_OK);
     return ctx;
@@ -2330,6 +2337,11 @@ static void reset_aed_overlap_state(OmniAedOverlapSegmenterCtx* ctx) {
     ctx->continuation_start_ms = -1;
     ctx->emitted_until_ms = 0;
     ctx->emitted_padded_until_ms = 0;
+    ctx->has_last_committed_frame = false;
+    ctx->last_committed_frame.speech = 0.0f;
+    ctx->last_committed_frame.singing = 0.0f;
+    ctx->last_committed_frame.music = 0.0f;
+    ctx->last_committed_frame.coverage = 0;
     ctx->flushed = false;
 }
 
@@ -2350,15 +2362,42 @@ static int min_aed_inference_samples(void) {
     return FRAME_LENGTH + FRAME_SHIFT;
 }
 
+/* Symmetric linear trapezoid window over actual frame count.
+ * In a hop+overlap transition between window k (right tail) and window k+1 (left head),
+ * the start of the overlap favors window k (more left context) and the end of the overlap
+ * favors window k+1 (more right context). All weights stay strictly positive (>= 1e-3f)
+ * so single-coverage head/tail frames never collapse to zero. */
 static float overlap_frame_weight(const OmniAedOverlapConfig& cfg, int local_frame, int num_frames) {
-    if (cfg.overlap_ms <= 0) return 1.0f;
-    int local_ms = local_frame * 10;
-    int window_ms = cfg.hop_ms + cfg.overlap_ms;
-    if (local_ms < cfg.overlap_ms || local_ms >= window_ms - cfg.overlap_ms) {
-        return 0.35f;
+    int ov_frames = ms_to_frames(cfg.overlap_ms);
+    if (ov_frames <= 0 || num_frames <= 1) return 1.0f;
+    if (local_frame < 0 || local_frame >= num_frames) return 1e-3f;
+    float w = 1.0f;
+    if (local_frame < ov_frames) {
+        float wl = ((float)local_frame + 0.5f) / (float)ov_frames;
+        if (wl < w) w = wl;
     }
-    if (local_frame < 0 || local_frame >= num_frames) return 0.35f;
-    return 1.0f;
+    if (local_frame >= num_frames - ov_frames) {
+        float wr = ((float)(num_frames - local_frame) - 0.5f) / (float)ov_frames;
+        if (wr < w) w = wr;
+    }
+    if (w < 1e-3f) w = 1e-3f;
+    return w;
+}
+
+static bool aed_flush_should_run_trailing_window(
+    int64_t next_start,
+    int64_t total_samples,
+    int64_t overlap_samples,
+    int64_t available_until_frame)
+{
+    int64_t remaining = total_samples - next_start;
+    if (remaining < min_aed_inference_samples()) return false;
+    /* When at least one window has already run, skip a trailing window that fits
+     * inside the previous overlap or adds zero frames beyond available_until_frame. */
+    if (next_start == 0) return true;
+    if (remaining <= overlap_samples) return false;
+    int64_t tail_frames = 1 + (remaining - FRAME_LENGTH) / FRAME_SHIFT;
+    return (next_start / FRAME_SHIFT + tail_frames) > available_until_frame;
 }
 
 static int ensure_timeline_frame(OmniAedOverlapSegmenterCtx* ctx, int64_t frame_idx) {
@@ -2448,8 +2487,23 @@ static int commit_aed_overlap_frames(OmniAedOverlapSegmenterCtx* ctx, int64_t co
                 out.singing = (float)(f.singing_sum / f.weight_sum);
                 out.music = (float)(f.music_sum / f.weight_sum);
                 out.coverage = f.coverage;
+            } else if (ctx->has_last_committed_frame) {
+                /* Hold last committed probabilities across uncovered fbank boundary gaps
+                 * (e.g. overlap_ms < 20ms with 25ms frame length), surviving history pruning,
+                 * to avoid injecting fake silence. */
+                out.speech = ctx->last_committed_frame.speech;
+                out.singing = ctx->last_committed_frame.singing;
+                out.music = ctx->last_committed_frame.music;
+                out.coverage = 0;
             }
+        } else if (ctx->has_last_committed_frame) {
+            out.speech = ctx->last_committed_frame.speech;
+            out.singing = ctx->last_committed_frame.singing;
+            out.music = ctx->last_committed_frame.music;
+            out.coverage = 0;
         }
+        ctx->last_committed_frame = out;
+        ctx->has_last_committed_frame = true;
         ctx->committed_frames.push_back(out);
     }
     ctx->committed_until_frame = commit_to_frame;
@@ -2793,13 +2847,23 @@ static std::vector<AedExtractedEvent> extract_aed_overlap_events(
     }
     events.swap(compacted);
 
-    if (cfg.merge_gap_ms <= 0 || events.size() < 3) return events;
+    /* Bridge short silence (merge_gap_ms) or music-only (music_gap_tolerance_ms)
+     * gaps between adjacent transcribable (speech|singing) events. Each knob is
+     * independent, and neither may swallow a gap that already meets hard_split_pause_ms. */
+    if (events.size() < 3 ||
+        (cfg.merge_gap_ms <= 0 && cfg.music_gap_tolerance_ms <= 0)) {
+        return events;
+    }
 
     std::vector<AedExtractedEvent> merged;
     for (size_t i = 0; i < events.size(); ++i) {
         int gap_ms = events[i].end_ms - events[i].start_ms;
-        bool mergeable_silence_gap = events[i].mask == 0 && gap_ms <= cfg.merge_gap_ms;
+        bool blocked_by_hard_pause = (gap_ms >= cfg.hard_split_pause_ms);
+        bool mergeable_silence_gap =
+            !blocked_by_hard_pause && cfg.merge_gap_ms > 0 &&
+            events[i].mask == 0 && gap_ms <= cfg.merge_gap_ms;
         bool mergeable_music_gap =
+            !blocked_by_hard_pause && cfg.music_gap_tolerance_ms > 0 &&
             events[i].mask == AED_MASK_MUSIC && gap_ms <= cfg.music_gap_tolerance_ms;
         if (!merged.empty() &&
             (mergeable_silence_gap || mergeable_music_gap) &&
@@ -3280,14 +3344,27 @@ int omni_aed_overlap_segmenter_flush(
         *out_event_count = 0;
         if (handle->flushed) return OMNI_OK;
 
-        int hop_samples = ms_to_samples(handle->config.hop_ms);
+        int64_t hop_samples = (int64_t)ms_to_samples(handle->config.hop_ms);
+        int64_t overlap_samples = (int64_t)ms_to_samples(handle->config.overlap_ms);
+        int64_t window_samples = hop_samples + overlap_samples;
         while (handle->next_window_start_sample < handle->total_samples) {
+            if (!aed_flush_should_run_trailing_window(
+                    handle->next_window_start_sample,
+                    handle->total_samples,
+                    overlap_samples,
+                    handle->available_until_frame)) {
+                handle->next_window_start_sample = handle->total_samples;
+                break;
+            }
             int64_t remaining = handle->total_samples - handle->next_window_start_sample;
-            if (remaining < min_aed_inference_samples()) break;
             int64_t start = handle->next_window_start_sample;
-            int64_t end = handle->total_samples;
+            int64_t end = (remaining > window_samples) ? (start + window_samples) : handle->total_samples;
             int ret = run_aed_overlap_window(handle, start, end);
             if (ret != OMNI_OK) return ret;
+            if (end == handle->total_samples) {
+                handle->next_window_start_sample = handle->total_samples;
+                break;
+            }
             handle->next_window_start_sample += hop_samples;
         }
 

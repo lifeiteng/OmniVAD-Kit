@@ -299,12 +299,12 @@ TypeScript 走 Emscripten WASM，Rust 包装同一套 C API。
 |---------------------------------------|------|------|
 | `hop` | `2.0` | 每步 AED 窗口前进量 |
 | `overlap` | `0.25` | 相邻窗口间保留的重叠 |
-| `edge_guard` | `0.0` | 丢弃距窗口边缘此范围内的概率 |
-| `hard_split_pause` | `2.0` | 静音停顿超过此值时强制切分 |
-| `max_chunk` | `60.0` | 可转写块的硬时长上限 |
-| `min_speech` | `0.2` | 丢弃短于此值的已提交事件 |
-| `merge_gap` | `0.2` | 合并间隔短于此值的同类事件 |
-| `music_gap_tolerance` | `0.0` | 延伸音乐段时容忍的最大间隔 |
+| `edge_guard` | `0.0` | 从最新 hop 末尾延迟提交该时长内的帧（仅控制延迟，不丢弃概率） |
+| `hard_split_pause` | `2.0` | 非可转写停顿达到或超过此值时强制切分（优先于 `merge_gap` / `music_gap_tolerance`） |
+| `max_chunk` | `60.0` | 可转写块的名义上限（提交时机可结合 `hard_split_lookahead` 延后） |
+| `min_speech` | `0.2` | 丢弃短于此值的非续接可转写区间（`speech` 或 `singing`） |
+| `merge_gap` | `0.2` | 跨越不超过此值的静音间隔桥接相邻可转写事件（须 `< hard_split_pause`） |
+| `music_gap_tolerance` | `0.0` | 跨越不超过此值的纯音乐间隔桥接相邻可转写事件（独立于 `merge_gap`，且须 `< hard_split_pause`） |
 | `pad_start` / `pad_end` | `0.0` | 提交片段的起 / 止补边 |
 | `speech_threshold` / `singing_threshold` / `music_threshold` | `0.5` | 各类别阈值 |
 

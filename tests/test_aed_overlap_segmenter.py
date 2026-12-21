@@ -544,7 +544,9 @@ def test_streaming_full_padding_emits_before_flush_when_confirmed_gap_is_suffici
 
 
 def test_flush_clamps_tail_padding_to_real_audio_duration():
-    audio = _real_speech_clip(0, duration=1.2)
+    # Append trailing silence so raw speech genuinely ends before EOF instead of
+    # relying on a window cold-start probability dip inside continuous speech.
+    audio = _concat_audio([_real_speech_clip(0, duration=0.8), _silence(0.4)])
     common = {
         "hop_seconds": 0.5,
         "overlap_seconds": 0.1,

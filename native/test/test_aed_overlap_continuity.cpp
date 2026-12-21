@@ -89,6 +89,9 @@ static OmniAedOverlapSegmenterCtx make_ctx(const OmniAedOverlapConfig& cfg) {
     ctx.continuation_start_ms = -1;
     ctx.emitted_until_ms = 0;
     ctx.emitted_padded_until_ms = 0;
+    ctx.has_last_committed_frame = false;
+    ctx.last_committed_frame = make_frame(0.0f, 0.0f, 0.0f);
+    ctx.last_committed_frame.coverage = 0;
     ctx.flushed = false;
     return ctx;
 }
@@ -729,6 +732,386 @@ static bool test_k_natural_pause_with_boundary_decay_still_cuts_at_gap() {
     return true;
 }
 
+static bool test_l_overlap_trapezoid_weights() {
+    OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+    cfg.hop_ms = 2000;
+    cfg.overlap_ms = 250;
+    const int n = 223; /* 2250ms with 25ms frame length / 10ms hop */
+
+    /* overlap_ms == 0 must return 1.0f everywhere */
+    OmniAedOverlapConfig no_ov = cfg;
+    no_ov.overlap_ms = 0;
+    if (std::fabs(overlap_frame_weight(no_ov, 0, n) - 1.0f) > 1e-6f ||
+        std::fabs(overlap_frame_weight(no_ov, n - 1, n) - 1.0f) > 1e-6f) {
+        fprintf(stderr, "FAIL Test L: overlap_ms=0 should return 1.0f\n");
+        return false;
+    }
+
+    /* Interior [25, 198) must be 1.0f */
+    for (int f = 25; f < n - 25; ++f) {
+        if (std::fabs(overlap_frame_weight(cfg, f, n) - 1.0f) > 1e-6f) {
+            fprintf(stderr, "FAIL Test L: interior frame %d weight != 1.0f\n", f);
+            return false;
+        }
+    }
+
+    /* Left ramp [0, 25) strictly positive and strictly increasing */
+    for (int f = 0; f < 25; ++f) {
+        float w = overlap_frame_weight(cfg, f, n);
+        if (!(w > 0.0f) || (f > 0 && !(w > overlap_frame_weight(cfg, f - 1, n)))) {
+            fprintf(stderr, "FAIL Test L: left ramp not strictly increasing at %d (w=%.4f)\n", f, w);
+            return false;
+        }
+    }
+    /* Right ramp [198, 223) strictly positive and strictly decreasing */
+    for (int f = n - 25; f < n; ++f) {
+        float w = overlap_frame_weight(cfg, f, n);
+        if (!(w > 0.0f) || (f > n - 25 && !(w < overlap_frame_weight(cfg, f - 1, n)))) {
+            fprintf(stderr, "FAIL Test L: right ramp not strictly decreasing at %d (w=%.4f)\n", f, w);
+            return false;
+        }
+    }
+
+    /* Paired overlap frames between window k (starts 0) and window k+1 (starts 200):
+     * frame 200 favors prev window; frame 222 favors next window; midpoint 211 is equal. */
+    const float w_prev_start = overlap_frame_weight(cfg, 200, n);
+    const float w_next_start = overlap_frame_weight(cfg, 0, n);
+    const float w_prev_end = overlap_frame_weight(cfg, 222, n);
+    const float w_next_end = overlap_frame_weight(cfg, 22, n);
+    const float w_prev_mid = overlap_frame_weight(cfg, 211, n);
+    const float w_next_mid = overlap_frame_weight(cfg, 11, n);
+    if (!(w_prev_start > w_next_start * 5.0f) ||
+        !(w_next_end > w_prev_end * 5.0f) ||
+        std::fabs(w_prev_mid - w_next_mid) > 1e-4f) {
+        fprintf(stderr,
+                "FAIL Test L: bad paired overlap weights start=(%.3f,%.3f) mid=(%.3f,%.3f) end=(%.3f,%.3f)\n",
+                w_prev_start, w_next_start, w_prev_mid, w_next_mid, w_prev_end, w_next_end);
+        return false;
+    }
+
+    /* Short tail window (num_frames < 2 * ov_frames): strictly positive and symmetric */
+    const int n_short = 38;
+    for (int f = 0; f < n_short; ++f) {
+        float wf = overlap_frame_weight(cfg, f, n_short);
+        float wm = overlap_frame_weight(cfg, n_short - 1 - f, n_short);
+        if (!(wf >= 1e-3f) || std::fabs(wf - wm) > 1e-5f) {
+            fprintf(stderr, "FAIL Test L: short window frame %d invalid (%.4f vs %.4f)\n", f, wf, wm);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_m_flush_skips_redundant_micro_window() {
+    const char* model_paths[] = {
+        "../models/aed.omnivad",
+        "models/aed.omnivad",
+        "../../models/aed.omnivad",
+    };
+    const char* model_path = nullptr;
+    for (size_t i = 0; i < sizeof(model_paths) / sizeof(model_paths[0]); ++i) {
+        FILE* fp = fopen(model_paths[i], "rb");
+        if (fp) {
+            fclose(fp);
+            model_path = model_paths[i];
+            break;
+        }
+    }
+    if (!model_path) {
+        fprintf(stderr, "FAIL Test M: could not locate aed.omnivad\n");
+        return false;
+    }
+
+    OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+    cfg.hop_ms = 2000;
+    cfg.overlap_ms = 250;
+    int err = OMNI_OK;
+    OmniAedOverlapSegmenterHandle h = omni_aed_overlap_segmenter_create(model_path, &cfg, &err);
+    if (!h || err != OMNI_OK) {
+        fprintf(stderr, "FAIL Test M: create failed err=%d\n", err);
+        return false;
+    }
+
+    auto run_real = [&](int n_samples, int64_t exp_committed, int64_t exp_latest_start, const char* label) {
+        omni_aed_overlap_segmenter_reset(h);
+        std::vector<float> audio((size_t)n_samples, 0.0f);
+        OmniAedOnlineSegment* segs = nullptr;
+        OmniAedOnlineEvent* evts = nullptr;
+        int n_seg = 0, n_evt = 0;
+        int rc = omni_aed_overlap_segmenter_ingest(
+            h, audio.data(), n_samples, &segs, &n_seg, &evts, &n_evt);
+        omni_free(segs); omni_free(evts);
+        if (rc != OMNI_OK) {
+            fprintf(stderr, "FAIL Test M (%s): ingest rc=%d\n", label, rc);
+            return false;
+        }
+        rc = omni_aed_overlap_segmenter_flush(h, &segs, &n_seg, &evts, &n_evt);
+        omni_free(segs); omni_free(evts);
+        if (rc != OMNI_OK) {
+            fprintf(stderr, "FAIL Test M (%s): flush rc=%d\n", label, rc);
+            return false;
+        }
+        if (h->committed_until_frame != exp_committed ||
+            h->latest_window_start_frame != exp_latest_start) {
+            fprintf(stderr,
+                    "FAIL Test M (%s): committed=%lld (exp %lld), latest_start=%lld (exp %lld)\n",
+                    label, (long long)h->committed_until_frame, (long long)exp_committed,
+                    (long long)h->latest_window_start_frame, (long long)exp_latest_start);
+            return false;
+        }
+        /* Second flush must be idempotent */
+        rc = omni_aed_overlap_segmenter_flush(h, &segs, &n_seg, &evts, &n_evt);
+        bool ok = (rc == OMNI_OK && n_seg == 0 && n_evt == 0);
+        omni_free(segs); omni_free(evts);
+        if (!ok) {
+            fprintf(stderr, "FAIL Test M (%s): double flush not idempotent (rc=%d, seg=%d, evt=%d)\n",
+                    label, rc, n_seg, n_evt);
+            return false;
+        }
+        return true;
+    };
+
+    bool ok = true;
+    /* 559 samples: below min inference length (560) -> 0 frames */
+    ok = ok && run_real(559, 0, 0, "559_samples");
+    /* 560 samples: minimum inference length -> 2 frames */
+    ok = ok && run_real(560, 2, 0, "560_samples");
+    /* 36000 samples (2250ms = hop+overlap): skip redundant trailing micro-window */
+    ok = ok && run_real(36000, 223, 0, "36000_exact_window");
+    /* 36079 samples (2250ms + 79 samples -> still 23 tail frames, 0 new frames): skip */
+    ok = ok && run_real(36079, 223, 0, "36079_zero_new_frames");
+    /* 36160 samples (2260ms -> 24 tail frames, 1 new frame): must run tail window at frame 200 */
+    ok = ok && run_real(36160, 224, 200, "36160_one_new_frame");
+    /* 66400 samples (4150ms = 2*hop+150ms): single tail window at frame 200 covering to frame 413 */
+    ok = ok && run_real(66400, 413, 200, "66400_single_tail");
+
+    omni_aed_overlap_segmenter_destroy(h);
+    return ok;
+}
+
+static bool test_n_gap_merge_decoupling_and_hard_pause_priority() {
+    /* N1: merge_gap_ms=0 must NOT silently disable music_gap_tolerance_ms=500 */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.merge_gap_ms = 0;
+        cfg.music_gap_tolerance_ms = 500;
+        cfg.hard_split_pause_ms = 2000;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.8f);
+        push_frames(frames, 300, 0.1f, 0.0f, 0.8f);
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.8f);
+        auto evs = extract_aed_overlap_events(frames, 0, cfg, 2300, true, false);
+        if (evs.size() != 1 || !is_transcribable_mask(evs[0].mask)) {
+            fprintf(stderr, "FAIL Test N1: merge_gap_ms=0 disabled music_gap_tolerance_ms=500 (evs=%zu)\n", evs.size());
+            return false;
+        }
+    }
+
+    /* N2: hard_split_pause_ms=100 must beat merge_gap_ms=200 on 150ms silence */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.merge_gap_ms = 200;
+        cfg.music_gap_tolerance_ms = 0;
+        cfg.hard_split_pause_ms = 100;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        push_frames(frames, 150, 0.0f, 0.0f, 0.0f);
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        auto evs = extract_aed_overlap_events(frames, 0, cfg, 2150, true, false);
+        auto segs = build_aed_overlap_segments(evs, cfg, true);
+        if (segs.size() != 2) {
+            fprintf(stderr, "FAIL Test N2: expected 2 segs (hard_pause beats merge_gap), got %zu\n", segs.size());
+            return false;
+        }
+    }
+
+    /* N3: hard_split_pause_ms=500 must beat music_gap_tolerance_ms=1500 on 600ms music gap */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.merge_gap_ms = 200;
+        cfg.music_gap_tolerance_ms = 1500;
+        cfg.hard_split_pause_ms = 500;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.8f);
+        push_frames(frames, 600, 0.1f, 0.0f, 0.8f);
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.8f);
+        auto evs = extract_aed_overlap_events(frames, 0, cfg, 2600, true, false);
+        auto segs = build_aed_overlap_segments(evs, cfg, true);
+        if (segs.size() != 2) {
+            fprintf(stderr, "FAIL Test N3: expected 2 segs (hard_pause beats music_gap_tolerance), got %zu\n", segs.size());
+            return false;
+        }
+    }
+
+    /* N4: exact boundary: gap == hard_split_pause_ms splits; gap == merge_gap_ms < hard_pause merges */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.merge_gap_ms = 300;
+        cfg.music_gap_tolerance_ms = 0;
+        cfg.hard_split_pause_ms = 200;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        push_frames(frames, 200, 0.0f, 0.0f, 0.0f);
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        auto evs = extract_aed_overlap_events(frames, 0, cfg, 2200, true, false);
+        auto segs = build_aed_overlap_segments(evs, cfg, true);
+        if (segs.size() != 2) {
+            fprintf(stderr, "FAIL Test N4a: gap == hard_split_pause_ms should split, got %zu\n", segs.size());
+            return false;
+        }
+
+        cfg.merge_gap_ms = 200;
+        cfg.hard_split_pause_ms = 300;
+        auto evs2 = extract_aed_overlap_events(frames, 0, cfg, 2200, true, false);
+        if (evs2.size() != 1 || evs2[0].start_ms != 0 || evs2[0].end_ms != 2200) {
+            fprintf(stderr, "FAIL Test N4b: gap == merge_gap_ms < hard_pause should merge into [0,2200), got %zu evs\n", evs2.size());
+            return false;
+        }
+    }
+
+    /* N5: hard_split_pause_ms == 0 disables all bridging */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.merge_gap_ms = 500;
+        cfg.music_gap_tolerance_ms = 500;
+        cfg.hard_split_pause_ms = 0;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        push_frames(frames, 50, 0.0f, 0.0f, 0.0f);
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        auto evs = extract_aed_overlap_events(frames, 0, cfg, 2050, true, false);
+        auto segs = build_aed_overlap_segments(evs, cfg, true);
+        if (evs.size() != 3 || segs.size() != 2) {
+            fprintf(stderr, "FAIL Test N5: hard_split_pause_ms=0 must block bridging (evs=%zu, segs=%zu)\n",
+                    evs.size(), segs.size());
+            return false;
+        }
+    }
+
+    /* N6: both knobs set: silence gap > merge_gap_ms and <= music_gap_tolerance_ms must NOT merge */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.merge_gap_ms = 100;
+        cfg.music_gap_tolerance_ms = 500;
+        cfg.hard_split_pause_ms = 2000;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        push_frames(frames, 300, 0.0f, 0.0f, 0.0f);
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.0f);
+        auto evs = extract_aed_overlap_events(frames, 0, cfg, 2300, true, false);
+        if (evs.size() != 3) {
+            fprintf(stderr, "FAIL Test N6: music_gap_tolerance_ms must not merge silence gap (evs=%zu)\n", evs.size());
+            return false;
+        }
+    }
+
+    /* N7: exact music_gap_tolerance_ms equality merges when < hard_split_pause_ms */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.merge_gap_ms = 0;
+        cfg.music_gap_tolerance_ms = 300;
+        cfg.hard_split_pause_ms = 400;
+        cfg.min_speech_ms = 200;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.8f);
+        push_frames(frames, 300, 0.1f, 0.0f, 0.8f);
+        push_frames(frames, 1000, 0.9f, 0.0f, 0.8f);
+        auto evs = extract_aed_overlap_events(frames, 0, cfg, 2300, true, false);
+        if (evs.size() != 1 || evs[0].start_ms != 0 || evs[0].end_ms != 2300) {
+            fprintf(stderr, "FAIL Test N7: gap == music_gap_tolerance_ms should merge into [0,2300), got %zu evs\n", evs.size());
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_o_zero_coverage_internal_gap_continuity() {
+    /* O1: leading uncovered frame stays zero; internal gap carries all 3 classes */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.overlap_ms = 0;
+        OmniAedOverlapSegmenterCtx ctx = make_ctx(cfg);
+        ctx.timeline_base_frame = 0;
+        ctx.available_until_frame = 6;
+        ctx.timeline.resize(6);
+        for (int i = 0; i < 6; ++i) {
+            ctx.timeline[i].speech_sum = 0.0;
+            ctx.timeline[i].singing_sum = 0.0;
+            ctx.timeline[i].music_sum = 0.0;
+            ctx.timeline[i].weight_sum = 0.0;
+            ctx.timeline[i].coverage = 0;
+        }
+        const int covered[] = {1, 4, 5};
+        for (int idx : covered) {
+            ctx.timeline[idx].speech_sum = 0.9;
+            ctx.timeline[idx].singing_sum = 0.3;
+            ctx.timeline[idx].music_sum = 0.7;
+            ctx.timeline[idx].weight_sum = 1.0;
+            ctx.timeline[idx].coverage = 1;
+        }
+        if (commit_aed_overlap_frames(&ctx, 6) != OMNI_OK || ctx.committed_frames.size() != 6) {
+            fprintf(stderr, "FAIL Test O1: commit failed\n");
+            return false;
+        }
+        if (ctx.committed_frames[0].coverage != 0 || ctx.committed_frames[0].speech != 0.0f) {
+            fprintf(stderr, "FAIL Test O1: leading uncovered frame should stay zero\n");
+            return false;
+        }
+        for (int g : {2, 3}) {
+            const auto& f = ctx.committed_frames[g];
+            if (f.coverage != 0 || std::fabs(f.speech - 0.9f) > 1e-4f ||
+                std::fabs(f.singing - 0.3f) > 1e-4f || std::fabs(f.music - 0.7f) > 1e-4f) {
+                fprintf(stderr, "FAIL Test O1: frame %d got cov=%d sp=%.3f sg=%.3f mu=%.3f\n",
+                        g, f.coverage, f.speech, f.singing, f.music);
+                return false;
+            }
+        }
+    }
+
+    /* O2: carry-forward MUST survive full history pruning (cross-ingest chunk invariance) */
+    {
+        OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+        cfg.overlap_ms = 0;
+        OmniAedOverlapSegmenterCtx ctx = make_ctx(cfg);
+        ctx.timeline_base_frame = 0;
+        ctx.available_until_frame = 4;
+        ctx.timeline.resize(4);
+        /* Frame 0: pure music (0.9) */
+        ctx.timeline[0] = {0.0, 0.2, 0.9, 1.0, 1};
+        /* Frames 1, 2: uncovered gap */
+        ctx.timeline[1] = {0.0, 0.0, 0.0, 0.0, 0};
+        ctx.timeline[2] = {0.0, 0.0, 0.0, 0.0, 0};
+        ctx.timeline[3] = {0.0, 0.2, 0.9, 1.0, 1};
+        if (commit_aed_overlap_frames(&ctx, 1) != OMNI_OK) return false;
+        /* Prune wipes committed_frames because there is no pending transcribable event */
+        prune_committed_frames_before(&ctx, ctx.committed_until_frame);
+        if (!ctx.committed_frames.empty()) {
+            fprintf(stderr, "FAIL Test O2: expected committed_frames cleared by prune\n");
+            return false;
+        }
+        if (commit_aed_overlap_frames(&ctx, 4) != OMNI_OK || ctx.committed_frames.size() != 3) {
+            fprintf(stderr, "FAIL Test O2: second commit failed\n");
+            return false;
+        }
+        for (int g : {0, 1}) {
+            const auto& f = ctx.committed_frames[g];
+            if (f.coverage != 0 || std::fabs(f.music - 0.9f) > 1e-4f ||
+                std::fabs(f.singing - 0.2f) > 1e-4f || f.speech != 0.0f) {
+                fprintf(stderr, "FAIL Test O2: post-prune gap frame %d lost history (cov=%d sp=%.3f sg=%.3f mu=%.3f)\n",
+                        g, f.coverage, f.speech, f.singing, f.music);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
     int fails = 0;
     if (!test_a_sm_sgm_alternation_not_zeroed()) ++fails;
@@ -742,6 +1125,10 @@ int main() {
     if (!test_i_compacted_high_speech_blip_not_excised()) ++fails;
     if (!test_j_non_grid_max_chunk_ms_preserves_exact_boundary()) ++fails;
     if (!test_k_natural_pause_with_boundary_decay_still_cuts_at_gap()) ++fails;
+    if (!test_l_overlap_trapezoid_weights()) ++fails;
+    if (!test_m_flush_skips_redundant_micro_window()) ++fails;
+    if (!test_n_gap_merge_decoupling_and_hard_pause_priority()) ++fails;
+    if (!test_o_zero_coverage_internal_gap_continuity()) ++fails;
     if (fails > 0) {
         fprintf(stderr, "%d test(s) failed.\n", fails);
         return 1;

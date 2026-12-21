@@ -320,12 +320,12 @@ transcribable chunks referencing the events they cover.
 |-------------------------------------------|---------|---------|
 | `hop` | `2.0` | AED window advance per step |
 | `overlap` | `0.25` | Overlap retained between adjacent windows |
-| `edge_guard` | `0.0` | Drop probabilities within this margin of a window edge |
-| `hard_split_pause` | `2.0` | Force a segment boundary after a silence pause this long |
-| `max_chunk` | `60.0` | Hard upper bound on a transcribable chunk |
-| `min_speech` | `0.2` | Drop committed events shorter than this |
-| `merge_gap` | `0.2` | Merge adjacent same-kind events across gaps shorter than this |
-| `music_gap_tolerance` | `0.0` | Tolerate music gaps up to this when extending a music run |
+| `edge_guard` | `0.0` | Delay frame commit by this margin from the end of the latest hop (latency control; does not discard probabilities) |
+| `hard_split_pause` | `2.0` | Force a segment boundary after a non-transcribable pause at least this long (takes priority over `merge_gap` / `music_gap_tolerance`) |
+| `max_chunk` | `60.0` | Nominal upper bound on a transcribable chunk (commit may wait for `hard_split_lookahead`) |
+| `min_speech` | `0.2` | Drop non-continuation transcribable spans (`speech` or `singing`) shorter than this |
+| `merge_gap` | `0.2` | Bridge adjacent transcribable events across silence gaps up to this (when `< hard_split_pause`) |
+| `music_gap_tolerance` | `0.0` | Bridge adjacent transcribable events across music-only gaps up to this (independent of `merge_gap`; when `< hard_split_pause`) |
 | `pad_start` / `pad_end` | `0.0` | Pad committed segment start / end |
 | `speech_threshold` / `singing_threshold` / `music_threshold` | `0.5` | Per-class thresholds |
 

@@ -486,12 +486,12 @@ typedef struct OmniAedOverlapSegmenterCtx* OmniAedOverlapSegmenterHandle;
 typedef struct {
     int hop_ms;
     int overlap_ms;
-    int edge_guard_ms;
-    int hard_split_pause_ms;
-    int max_chunk_ms;
-    int min_speech_ms;
-    int merge_gap_ms;
-    int music_gap_tolerance_ms;
+    int edge_guard_ms;           /* delay frame commit by this margin from the end of the latest hop (does not drop frames) */
+    int hard_split_pause_ms;     /* force a segment boundary when a non-transcribable pause >= this */
+    int max_chunk_ms;            /* nominal chunk cut target (commits delayed by hard_split_lookahead_ms) */
+    int min_speech_ms;           /* drop non-continuation transcribable spans shorter than this */
+    int merge_gap_ms;            /* bridge transcribable events across silence gaps <= this (< hard_split_pause_ms) */
+    int music_gap_tolerance_ms;  /* bridge transcribable events across music-only gaps <= this (< hard_split_pause_ms) */
     int pad_start_ms;
     int pad_end_ms;
     float speech_threshold;
