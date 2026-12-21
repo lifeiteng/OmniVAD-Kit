@@ -2552,7 +2552,9 @@ static AedSplitCandidate find_longest_aed_internal_gap(
     int current_start_ms,
     int max_end_ms,
     float speech_threshold,
-    float singing_threshold)
+    float singing_threshold,
+    const std::vector<AedCommittedFrame>* frames = nullptr,
+    int64_t base_frame = 0)
 {
     AedSplitCandidate best;
     best.valid = false;
@@ -2645,6 +2647,85 @@ static AedSplitCandidate find_longest_aed_internal_gap(
         int run_start_ms = first.start_ms;
         int run_end_ms = last.end_ms;
         int duration_ms = run_end_ms - run_start_ms;
+
+        /* Frame-level veto against sub-threshold speech/singing humps inside a
+         * gap (e.g. quiet "you know" peaking at ~0.42 < 0.50) and excessive
+         * edge overhangs beyond normal offset/onset decay. */
+        if (safe_to_excise && frames != nullptr && !frames->empty()) {
+            int64_t f0_i64 = (int64_t)(run_start_ms / 10) - base_frame;
+            int64_t f1_i64 = (int64_t)((run_end_ms + 9) / 10) - base_frame;
+            int64_t f_cap = (int64_t)frames->size();
+            if (f0_i64 < 0) f0_i64 = 0;
+            if (f1_i64 > f_cap) f1_i64 = f_cap;
+            if (f1_i64 > f0_i64) {
+                int f0 = (int)f0_i64;
+                int f1 = (int)f1_i64;
+                const float edge_sp = speech_threshold * 0.6f;
+                const float edge_sg = singing_threshold * 0.6f;
+                const float valley_sp = speech_threshold * 0.4f;
+                const float valley_sg = singing_threshold * 0.4f;
+                const float hump_sp = speech_threshold * 0.5f;
+                const float hump_sg = singing_threshold * 0.5f;
+                const int kMaxEdgeOverhangFrames = 10; /* 100ms */
+                const int kMinInteriorHumpFrames = 5;  /* 50ms */
+
+                for (int f = f0; f < f1; ++f) {
+                    const AedCommittedFrame& fr = (*frames)[(size_t)f];
+                    if (!std::isfinite(fr.speech) || !std::isfinite(fr.singing)) {
+                        safe_to_excise = false;
+                        break;
+                    }
+                }
+                if (safe_to_excise) {
+                    int lead_overhang = 0;
+                    while (f0 + lead_overhang < f1) {
+                        const AedCommittedFrame& fr = (*frames)[(size_t)(f0 + lead_overhang)];
+                        if (!(fr.speech >= edge_sp || fr.singing >= edge_sg)) break;
+                        ++lead_overhang;
+                    }
+                    int tail_overhang = 0;
+                    while (f1 - 1 - tail_overhang >= f0) {
+                        const AedCommittedFrame& fr = (*frames)[(size_t)(f1 - 1 - tail_overhang)];
+                        if (!(fr.speech >= edge_sp || fr.singing >= edge_sg)) break;
+                        ++tail_overhang;
+                    }
+                    if (lead_overhang > kMaxEdgeOverhangFrames ||
+                        tail_overhang > kMaxEdgeOverhangFrames) {
+                        safe_to_excise = false;
+                    } else {
+                        int inner_start = f0;
+                        while (inner_start < f1) {
+                            const AedCommittedFrame& fr = (*frames)[(size_t)inner_start];
+                            if (fr.speech < valley_sp && fr.singing < valley_sg) break;
+                            ++inner_start;
+                        }
+                        if (inner_start == f1) {
+                            safe_to_excise = false;
+                        } else {
+                            int inner_end = f1;
+                            while (inner_end > inner_start) {
+                                const AedCommittedFrame& fr = (*frames)[(size_t)(inner_end - 1)];
+                                if (fr.speech < valley_sp && fr.singing < valley_sg) break;
+                                --inner_end;
+                            }
+                            int hump_run = 0;
+                            for (int f = inner_start; f < inner_end; ++f) {
+                                const AedCommittedFrame& fr = (*frames)[(size_t)f];
+                                if (fr.speech >= hump_sp || fr.singing >= hump_sg) {
+                                    ++hump_run;
+                                    if (hump_run >= kMinInteriorHumpFrames) {
+                                        safe_to_excise = false;
+                                        break;
+                                    }
+                                } else {
+                                    hump_run = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if (safe_to_excise &&
             has_transcribable_before &&
@@ -2816,8 +2897,22 @@ static std::vector<AedExtractedEvent> extract_aed_overlap_events(
         }
         const bool is_continuation_span = (span_i == 0 && first_event_is_transcribable_continuation);
         const bool is_open_trailing_span = (!flushed && span_end + 1 == events.size());
+        bool span_has_speech = false;
+        for (size_t k = span_i; k <= span_end; ++k) {
+            if ((events[k].mask & AED_MASK_SPEECH) != 0) {
+                span_has_speech = true;
+                break;
+            }
+        }
+        /* Keep a 200ms floor for singing-only music blips when callers lower
+         * min_speech_ms (e.g. 80-120ms) to catch short speech backchannels;
+         * min_speech_ms == 0 still disables filtering completely. */
+        const int effective_min_ms =
+            (!span_has_speech && cfg.min_speech_ms > 0 && cfg.min_speech_ms < 200)
+                ? 200
+                : cfg.min_speech_ms;
         const int span_ms = events[span_end].end_ms - events[span_i].start_ms;
-        if (!is_continuation_span && span_ms < cfg.min_speech_ms) {
+        if (!is_continuation_span && span_ms < effective_min_ms) {
             if (is_open_trailing_span) {
                 /* Keep pending frames across ingest boundaries without letting an
                  * unconfirmed sub-min_speech blip trigger forced cuts or gap merges. */
@@ -2889,7 +2984,9 @@ static std::vector<AedExtractedSegment> build_aed_overlap_segments(
     const OmniAedOverlapConfig& cfg,
     bool flushed,
     bool first_event_is_transcribable_continuation = false,
-    int forced_continuation_start_ms = -1)
+    int forced_continuation_start_ms = -1,
+    const std::vector<AedCommittedFrame>* frames = nullptr,
+    int64_t base_frame = 0)
 {
     std::vector<AedExtractedSegment> segments;
     int current_start = -1;
@@ -2942,7 +3039,9 @@ static std::vector<AedExtractedSegment> build_aed_overlap_segments(
                     current_start,
                     current_start + cfg.max_chunk_ms,
                     cfg.speech_threshold,
-                    cfg.singing_threshold);
+                    cfg.singing_threshold,
+                    frames,
+                    base_frame);
                 seg.end_ms = gap.valid ? gap.start_ms : current_start + cfg.max_chunk_ms;
                 seg.event_start_idx = current_event_start;
                 seg.event_count = gap.valid
@@ -3142,7 +3241,9 @@ static int copy_aed_overlap_outputs(
         ctx->config,
         ctx->flushed,
         ctx->committed_base_is_transcribable_continuation,
-        ctx->continuation_start_ms);
+        ctx->continuation_start_ms,
+        &ctx->committed_frames,
+        ctx->committed_base_frame);
 
     std::vector<OmniAedOnlineSegment> segments;
     std::vector<OmniAedOnlineEvent> events;
@@ -3179,10 +3280,16 @@ static int copy_aed_overlap_outputs(
             int confirmed_until_ms = (int)(ctx->committed_until_frame * 10);
             int confirmed_gap_ms = confirmed_until_ms - seg.end_ms;
             /* A new transcribable run can be hidden until it reaches
-             * min_speech_ms, so keep that much extra confirmed silence before
-             * granting full right padding without a visible next boundary. */
+             * min_speech_ms (or 200ms for singing-only music blips when
+             * 0 < min_speech_ms < 200), so keep that much extra confirmed
+             * silence before granting full right padding without a visible
+             * next boundary. */
+            const int lookahead_min_speech_ms =
+                (ctx->config.min_speech_ms > 0 && ctx->config.min_speech_ms < 200)
+                    ? 200
+                    : ctx->config.min_speech_ms;
             int required_gap_ms =
-                ctx->config.pad_end_ms + ctx->config.pad_start_ms + ctx->config.min_speech_ms;
+                ctx->config.pad_end_ms + ctx->config.pad_start_ms + lookahead_min_speech_ms;
             if (confirmed_gap_ms < required_gap_ms) {
                 break;
             }

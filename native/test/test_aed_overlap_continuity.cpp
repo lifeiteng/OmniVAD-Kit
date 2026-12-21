@@ -1112,6 +1112,147 @@ static bool test_o_zero_coverage_internal_gap_continuity() {
     return true;
 }
 
+static bool test_p_subthreshold_speech_hump_not_excised() {
+    OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+    cfg.max_chunk_ms = 20000;
+    cfg.hard_split_lookahead_ms = 0;
+    cfg.hard_split_pause_ms = 2000;
+    cfg.min_speech_ms = 80;
+    cfg.merge_gap_ms = 200;
+
+    // P1: interior sub-threshold speech hump (modeled on a16z t=1624.15 "you know,")
+    // Gap [12000, 12800) has mean 0.119 < 0.35 and peak 0.42 < 0.50,
+    // but contains 150ms interior hump at 0.42 (>= 0.6*thr). Must pick clean [14800, 15300).
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 12000, 0.95f, 0.0f, 0.0f);
+        push_frames(frames, 150,   0.05f, 0.0f, 0.0f);
+        push_frames(frames, 150,   0.42f, 0.0f, 0.0f);
+        push_frames(frames, 500,   0.05f, 0.0f, 0.0f);
+        push_frames(frames, 2000,  0.95f, 0.0f, 0.0f);
+        push_frames(frames, 20,    0.42f, 0.0f, 0.0f);
+        push_frames(frames, 460,   0.05f, 0.0f, 0.0f);
+        push_frames(frames, 20,    0.42f, 0.0f, 0.0f);
+        push_frames(frames, 6000,  0.95f, 0.0f, 0.0f);
+        auto r = run_step_schedule(cfg, frames, 0);
+        if (r.size() < 2 || r[0].second != 14800 || r[1].first != 15300) {
+            fprintf(stderr, "FAIL Test P1 (interior sub-threshold hump): expected [14800, 15300), got seg0_end=%d seg1_start=%d\n",
+                    r.size() > 0 ? r[0].second : -1,
+                    r.size() > 1 ? r[1].first : -1);
+            return false;
+        }
+    }
+
+    // P2: excessive edge overhang (>100ms at >=0.5*thr) must veto [12000, 12600)
+    // and pick clean [14600, 15000).
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 12000, 0.95f, 0.0f, 0.0f);
+        push_frames(frames, 150,   0.38f, 0.0f, 0.0f);
+        push_frames(frames, 450,   0.05f, 0.0f, 0.0f);
+        push_frames(frames, 2000,  0.95f, 0.0f, 0.0f);
+        push_frames(frames, 400,   0.05f, 0.0f, 0.0f);
+        push_frames(frames, 6000,  0.95f, 0.0f, 0.0f);
+        auto r = run_step_schedule(cfg, frames, 0);
+        if (r.size() < 2 || r[0].second != 14600 || r[1].first != 15000) {
+            fprintf(stderr, "FAIL Test P2 (excessive edge overhang): expected [14600, 15000), got seg0_end=%d seg1_start=%d\n",
+                    r.size() > 0 ? r[0].second : -1,
+                    r.size() > 1 ? r[1].first : -1);
+            return false;
+        }
+    }
+
+    // P3: soft 110ms edge tail decaying 0.48 -> 0.26 (only 4 frames >= 0.30,
+    // 7 frames at 0.26 attached to left edge before dropping < 0.20),
+    // modeled on DQacCB9tDaw [73.33, 74.61]. Must STILL be accepted as clean gap.
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 12000, 0.95f, 0.0f, 0.0f);
+        frames.push_back(make_frame(0.48f, 0.0f, 0.0f));
+        frames.push_back(make_frame(0.41f, 0.0f, 0.0f));
+        frames.push_back(make_frame(0.36f, 0.0f, 0.0f));
+        frames.push_back(make_frame(0.31f, 0.0f, 0.0f));
+        push_frames(frames, 70,    0.26f, 0.0f, 0.0f);
+        push_frames(frames, 800,   0.05f, 0.0f, 0.0f);
+        push_frames(frames, 2000,  0.95f, 0.0f, 0.0f);
+        push_frames(frames, 400,   0.05f, 0.0f, 0.0f);
+        push_frames(frames, 6000,  0.95f, 0.0f, 0.0f);
+        auto r = run_step_schedule(cfg, frames, 0);
+        if (r.size() < 2 || r[0].second != 12000 || r[1].first != 12910) {
+            fprintf(stderr, "FAIL Test P3 (soft 110ms decay tail): expected [12000, 12910), got seg0_end=%d seg1_start=%d\n",
+                    r.size() > 0 ? r[0].second : -1,
+                    r.size() > 1 ? r[1].first : -1);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool test_q_singing_only_music_blip_uses_200ms_floor_while_speech_honors_min_speech() {
+    OmniAedOverlapConfig cfg = omni_aed_overlap_config_default();
+    cfg.min_speech_ms = 120;
+    cfg.hard_split_pause_ms = 4000;
+    cfg.max_chunk_ms = 60000;
+    cfg.hard_split_lookahead_ms = 0;
+
+    // Q1: 140ms singing-only music blip with min_speech_ms=120 -> dropped (200ms floor).
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 500, 0.05f, 0.05f, 0.98f);
+        push_frames(frames, 140, 0.25f, 0.60f, 0.98f);
+        push_frames(frames, 500, 0.05f, 0.05f, 0.98f);
+        auto r = run_step_schedule(cfg, frames, 0);
+        if (!r.empty()) {
+            fprintf(stderr, "FAIL Test Q1 (singing-only 140ms blip): expected 0 segs, got %zu\n", r.size());
+            return false;
+        }
+    }
+
+    // Q2: 140ms speech with min_speech_ms=120 -> preserved [500, 640).
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 500, 0.02f, 0.02f, 0.02f);
+        push_frames(frames, 140, 0.85f, 0.05f, 0.02f);
+        push_frames(frames, 500, 0.02f, 0.02f, 0.02f);
+        auto r = run_step_schedule(cfg, frames, 0);
+        if (r.size() != 1 || r[0].first != 500 || r[0].second != 640) {
+            fprintf(stderr, "FAIL Test Q2 (speech 140ms): expected 1 seg [500, 640), got count=%zu\n", r.size());
+            return false;
+        }
+    }
+
+    // Q3: 220ms singing+music with min_speech_ms=120 -> preserved [500, 720).
+    {
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 500, 0.05f, 0.05f, 0.98f);
+        push_frames(frames, 220, 0.10f, 0.75f, 0.98f);
+        push_frames(frames, 500, 0.05f, 0.05f, 0.98f);
+        auto r = run_step_schedule(cfg, frames, 0);
+        if (r.size() != 1 || r[0].first != 500 || r[0].second != 720) {
+            fprintf(stderr, "FAIL Test Q3 (singing+music 220ms): expected 1 seg [500, 720), got count=%zu\n", r.size());
+            return false;
+        }
+    }
+
+    // Q4: min_speech_ms=0 truly disables filtering even for 140ms singing-only blip.
+    {
+        OmniAedOverlapConfig cfg0 = cfg;
+        cfg0.min_speech_ms = 0;
+        std::vector<AedCommittedFrame> frames;
+        push_frames(frames, 500, 0.05f, 0.05f, 0.98f);
+        push_frames(frames, 140, 0.25f, 0.60f, 0.98f);
+        push_frames(frames, 500, 0.05f, 0.05f, 0.98f);
+        auto r = run_step_schedule(cfg0, frames, 0);
+        if (r.size() != 1 || r[0].first != 500 || r[0].second != 640) {
+            fprintf(stderr, "FAIL Test Q4 (min_speech_ms=0): expected 1 seg [500, 640), got count=%zu\n", r.size());
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     int fails = 0;
     if (!test_a_sm_sgm_alternation_not_zeroed()) ++fails;
@@ -1129,6 +1270,8 @@ int main() {
     if (!test_m_flush_skips_redundant_micro_window()) ++fails;
     if (!test_n_gap_merge_decoupling_and_hard_pause_priority()) ++fails;
     if (!test_o_zero_coverage_internal_gap_continuity()) ++fails;
+    if (!test_p_subthreshold_speech_hump_not_excised()) ++fails;
+    if (!test_q_singing_only_music_blip_uses_200ms_floor_while_speech_honors_min_speech()) ++fails;
     if (fails > 0) {
         fprintf(stderr, "%d test(s) failed.\n", fails);
         return 1;
